@@ -1,0 +1,4 @@
+interface:
+  display_name: "EphysFlow Agent"
+  short_description: "Guided in-vivo electrophysiology QC/drift diagnosis, hardware-safe spike sorting, human SUA curation, and bespoke downstream modeling powered by EphysFlow"
+  default_prompt: "Use $ephysflow-agent to align my electrode hardware and study design, run pre-sorting QC/line-noise/drift audit, guide mandatory human SUA waveform review, and design reproducible animal-level downstream analysis."
