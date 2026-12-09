@@ -409,3 +409,114 @@ def test_validator_accepts_mua_fallback_and_verifies_unbiased_animal_lfp_couplin
         w.write_table("animal_lfp_coupling", anim_cpl_tampered)
     ok_cb, iss_cb = validate_custom_analysis_dir(out_cpl_bad, deriv_sua)
     assert not ok_cb and any(i["code"] == "LFP_COUPLING_MISMATCH" for i in iss_cb), iss_cb
+
+
+def test_playbook3_low_nyquist_band_power_fallback_passes_validator(tmp_path: Path) -> None:
+    """When LFP sampling rate yields Nyquist < 100 Hz (so 1-100 Hz `band_power_fraction` is all-NaN),
+    Playbook 3 (`region_coupling_phase_evoked.py`) must automatically fall back to `covered_band_power_fraction`
+    for stats, omnibus, and figures, and pass `validate_custom_analysis_dir` cleanly."""
+    raw_dir = tmp_path / "raw_low_nyq"
+    raw_dir.mkdir()
+    proj_dir = tmp_path / "study_low_nyq"
+
+    sf_wbc = 10000.0
+    sf_lfp = 120.0  # Nyquist = 60 Hz < 100 Hz -> band_power_fraction is all-NaN, covered_band_power_fraction is finite
+    dur_s = 20.0
+    n_wbc = int(dur_s * sf_wbc)
+    n_lfp = int(dur_s * sf_lfp)
+    t_lfp = np.arange(n_lfp) / sf_lfp
+    wf_t = np.linspace(-0.4, 0.8, 13)
+    wf = (-120.0 * np.exp(-0.5 * (wf_t / 0.14) ** 2) + 38.0 * np.exp(-0.5 * ((wf_t - 0.32) / 0.18) ** 2)).astype(np.float32)
+
+    lfp_paths: dict[str, Path] = {}
+    for idx in range(6):
+        grp = "Vehicle" if idx < 3 else "Drug"
+        rid = f"L0{idx + 1}_{grp}"
+        rng = np.random.default_rng(1200 + idx)
+        wbc = rng.normal(0.0, 6.0, size=(n_wbc, 2)).astype(np.float32)
+        for st in np.arange(0.5, dur_s - 0.5, 0.3):
+            k = int(round(st * sf_wbc))
+            wbc[k : k + len(wf), 0] += wf
+            wbc[k : k + len(wf), 1] += wf
+        np.save(raw_dir / f"{rid}.npy", wbc)
+
+        lfp = rng.normal(0.0, 4.0, size=(n_lfp, 2)).astype(np.float32)
+        amp_theta = 30.0 if grp == "Drug" else 14.0
+        lfp[:, 0] += (amp_theta * np.cos(2.0 * np.pi * 6.0 * t_lfp)).astype(np.float32)
+        lfp[:, 1] += (amp_theta * 0.8 * np.sin(2.0 * np.pi * 6.0 * t_lfp)).astype(np.float32)
+        lfp_p = raw_dir / f"{rid}_lfp.npy"
+        np.save(lfp_p, lfp)
+        lfp_paths[rid] = lfp_p
+
+    runner = CliRunner()
+    assert runner.invoke(
+        app, ["init", "--raw-dir", str(raw_dir), "--file-glob", "*_Vehicle.npy,*_Drug.npy", "--out", str(proj_dir), "--fs", "10000"]
+    ).exit_code == 0
+    sheet_p = proj_dir / "experiment_sheet.xlsx"
+    sh = read_excel_workbook(sheet_p)
+    recs = sh["Recordings"]
+    recs["group"] = ["Vehicle" if "Vehicle" in str(r) else "Drug" for r in recs["recording_id"]]
+    recs["animal_id"] = [str(r).split("_")[0] for r in recs["recording_id"]]
+    recs["wb_input_reference"] = "hardware_native"
+    recs["lfp_input_reference"] = "hardware_native"
+    recs["lfp_file_path"] = [str(lfp_paths[str(r)]) for r in recs["recording_id"]]
+    recs["lfp_file_format"] = "npy"
+    recs["lfp_sampling_rate_hz"] = sf_lfp
+    sh["Recordings"] = recs
+
+    hw = sh["Hardware"].set_index("key")
+    hw.loc["experimental_design", "value"] = "independent"
+    hw.loc["electrode_type", "value"] = "microwire"
+    hw.loc["sorting_mode", "value"] = "per_channel"
+    hw.loc["sorter_name", "value"] = "mock_threshold"
+    hw.loc["spike_reference", "value"] = "none"
+    sh["Hardware"] = hw.reset_index()
+
+    ev_rows, reg_rows = [], []
+    for rid in recs["recording_id"].tolist():
+        ev_rows.append({"recording_id": rid, "event_id": f"{rid}_e1", "event_name": "stim", "event_time_s": "8"})
+        reg_rows.append({"recording_id": rid, "stream_id": "LFP", "channel_id": "LFP01", "region": "CA1"})
+        reg_rows.append({"recording_id": rid, "stream_id": "LFP", "channel_id": "LFP02", "region": "PFC"})
+        reg_rows.append({"recording_id": rid, "stream_id": "WBC", "channel_id": "WB01", "region": "CA1"})
+        reg_rows.append({"recording_id": rid, "stream_id": "WBC", "channel_id": "WB02", "region": "PFC"})
+    sh["Events"] = pd.DataFrame(ev_rows)
+    sh["Regions"] = pd.DataFrame(reg_rows)
+    write_excel_workbook(sheet_p, sh)
+
+    r_pre = runner.invoke(app, ["precheck", str(proj_dir)])
+    assert r_pre.exit_code == 0, r_pre.output
+    r_up = runner.invoke(app, ["upstream", str(proj_dir)])
+    assert r_up.exit_code == 0, r_up.output
+    deriv = proj_dir / "derivatives"
+    for rid in recs["recording_id"].tolist():
+        lay = RecordingLayout(deriv, rid, sorting_mode="per_channel", sorter="mock_threshold")
+        tpl = pd.read_csv(lay.review / "curation_overrides_template.csv", dtype=str, keep_default_na=False)
+        tpl["decision"] = np.where(tpl["auto_tier"] == "empty_cohort", "confirm_empty", "retain")
+        tpl["reviewer"] = "DrLowNyq"
+        tpl.to_csv(lay.review / "curation_overrides.csv", index=False)
+    r_res = runner.invoke(app, ["resume", str(proj_dir)])
+    assert r_res.exit_code == 0, r_res.output
+
+    out_pb3 = tmp_path / "pb3_low_nyq"
+    run_region_lfp_coupling(deriv, out_pb3, event_name="stim")
+
+    anim_bp = pd.read_parquet(out_pb3 / "animal_lfp_region_bands.parquet")
+    assert anim_bp["band_power_fraction"].isna().all()
+    assert anim_bp["covered_band_power_fraction"].notna().any()
+
+    bp_stats = pd.read_parquet(out_pb3 / "lfp_region_band_statistics.parquet")
+    omni = pd.read_parquet(out_pb3 / "group_x_band_omnibus.parquet")
+    assert set(bp_stats["endpoint"].astype(str)) == {"band_power_fraction"}
+    assert bp_stats["p_value"].isna().all()
+    assert set(omni["endpoint"].astype(str)) == {"band_power_fraction"}
+    assert set(omni["test_status"].astype(str)) == {"not_estimable"}
+
+    abs_p = out_pb3 / "lfp_region_band_abs_statistics.parquet"
+    assert abs_p.is_file()
+    bp_abs = pd.read_parquet(abs_p)
+    assert set(bp_abs["endpoint"].astype(str)) == {"covered_band_power_fraction"}
+    assert bp_abs["mean_Vehicle"].notna().any() and bp_abs["mean_Drug"].notna().any()
+    assert (out_pb3 / "figures" / "region_lfp_band_power.png").stat().st_size > 1000
+
+    ok_ln, iss_ln = validate_custom_analysis_dir(out_pb3, deriv)
+    assert ok_ln, iss_ln

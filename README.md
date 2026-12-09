@@ -1,10 +1,10 @@
 # EphysFlow-Agent
 
-**Version 2.0.0** · MIT License · Companion AI Research Agent for [`EphysFlow`](../EphysFlow)
+**Version 2.0.0** · MIT License · Companion AI Research Agent for [`EphysFlow`](https://github.com/Gregliu9627/EphysFlow)
 
 `EphysFlow-Agent` 是一个面向在体电生理（Plexon `.plx`/`.pl2`、SpikeGLX、Open Ephys、NWB、Intan、Blackrock、Neuralynx、SpikeGadgets、EDF 及 `.npy`/`.bin`/`.dat`；单电极、微丝阵列、四极体 Tetrode、高密度 64–384 通道硅电极）的**通用 AI 科研分析技能包（Agent Skill）**。
 
-用户只需在熟悉的 AI 对话框（Antigravity / Claude Code / Codex / Cursor）里提供原始数据文件夹并描述实验设计，AI 即可通过锁定核心 [`EphysFlow`](../EphysFlow)（`ephysflow>=2.0.0`）完成硬件拓扑对齐、分块流式质控与工频/漂移诊断、连续时间轴余弦过渡窗分选、**强制人工波形审核停机**（全队列统一 `cohort_unit_review.html`）、不可变 `bundle_lock.json` 冻结，以及标准/个性化下游建模与出口统计学校验。
+用户只需在熟悉的 AI 对话框（Antigravity / Claude Code / Codex / Cursor）里提供原始数据文件夹并描述实验设计，AI 即可通过锁定核心 [`EphysFlow`](https://github.com/Gregliu9627/EphysFlow)（`ephysflow>=2.0.0`）完成硬件拓扑对齐、分块流式质控与工频/漂移诊断、连续时间轴余弦过渡窗分选、**强制人工波形审核停机**（全队列统一 `cohort_unit_review.html`）、不可变 `bundle_lock.json` 冻结，以及标准/个性化下游建模与出口统计学校验。
 
 ---
 
@@ -20,9 +20,9 @@
 ## 二、快速安装
 
 ```bash
-# 1. 本地双仓库开发/发布前安装（先安装本地计算核心 EphysFlow，再按需检查依赖）
-pip install -e ../EphysFlow
+# 1. 安装锁定计算核心 EphysFlow 及依赖
 pip install -r requirements.txt
+# 若使用本地双仓库源码开发，可改为: pip install -e ../EphysFlow
 ephys doctor
 
 # 2. 将技能包链接/克隆至 AI 客户端 Skills 目录

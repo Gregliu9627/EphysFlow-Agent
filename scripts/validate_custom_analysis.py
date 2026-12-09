@@ -336,6 +336,27 @@ def _recompute_expected_inferential_table(
                 if ep_col in src.columns:
                     return inf_v.compare_groups(src, value_column=ep_col, group_order=builtin_order)
             return None
+        if stem == "lfp_region_band_abs_statistics":
+            src = _src_table("animal_lfp_region_bands")
+            if src is not None and not src.empty:
+                nyq = (
+                    pd.to_numeric(src["nyquist_hz"], errors="coerce").dropna().to_numpy(float)
+                    if "nyquist_hz" in src.columns
+                    else np.empty(0, dtype=float)
+                )
+                uniform_nyq = bool(nyq.size > 0 and (float(np.max(nyq)) - float(np.min(nyq))) <= 0.5)
+                alt_col = (
+                    "covered_band_power_fraction"
+                    if (
+                        uniform_nyq
+                        and "covered_band_power_fraction" in src.columns
+                        and pd.to_numeric(src["covered_band_power_fraction"], errors="coerce").notna().any()
+                    )
+                    else "band_power"
+                )
+                if alt_col in src.columns:
+                    return inf_v.compare_groups(src, value_column=alt_col, group_order=builtin_order)
+            return None
         if stem in compare_map:
             anim_stem, val_col = compare_map[stem]
             src = _src_table(anim_stem)

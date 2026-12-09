@@ -42,6 +42,8 @@ _LEGACY_OWNED_FILES: tuple[str, ...] = (
     "animal_lfp_region_bands.csv",
     "lfp_region_band_statistics.parquet",
     "lfp_region_band_statistics.csv",
+    "lfp_region_band_abs_statistics.parquet",
+    "lfp_region_band_abs_statistics.csv",
     "group_x_band_omnibus.parquet",
     "group_x_band_omnibus.csv",
     "animal_lfp_aperiodic.parquet",
@@ -144,6 +146,25 @@ def _resolve_region_for_recording(
     return per_rec.get((str(rec_id).strip(), str(ch_id).strip()), glob.get(str(ch_id).strip(), "unmapped"))
 
 
+def _select_band_power_metric(df: pd.DataFrame) -> str:
+    """Choose primary relative band power column; when Nyquist < 100 Hz, use covered fraction only if Nyquist is uniform."""
+    if "band_power_fraction" in df.columns and pd.to_numeric(df["band_power_fraction"], errors="coerce").notna().any():
+        return "band_power_fraction"
+    nyq = (
+        pd.to_numeric(df["nyquist_hz"], errors="coerce").dropna().to_numpy(float)
+        if "nyquist_hz" in df.columns
+        else np.empty(0, dtype=float)
+    )
+    uniform_nyq = bool(nyq.size > 0 and (float(np.max(nyq)) - float(np.min(nyq))) <= 0.5)
+    if (
+        uniform_nyq
+        and "covered_band_power_fraction" in df.columns
+        and pd.to_numeric(df["covered_band_power_fraction"], errors="coerce").notna().any()
+    ):
+        return "covered_band_power_fraction"
+    return "band_power"
+
+
 def _render_lfp_figure(out_dir: Path, animal_bp: pd.DataFrame) -> list[str]:
     fig_dir = out_dir / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
@@ -154,6 +175,7 @@ def _render_lfp_figure(out_dir: Path, animal_bp: pd.DataFrame) -> list[str]:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    val_col = _select_band_power_metric(animal_bp)
     labels = list(dict.fromkeys(animal_bp["analysis_label"].astype(str)))
     groups = list(dict.fromkeys(animal_bp["group"].astype(str)))
     palette = ["#2563eb", "#dc2626", "#059669", "#d97706"]
@@ -167,13 +189,19 @@ def _render_lfp_figure(out_dir: Path, animal_bp: pd.DataFrame) -> list[str]:
         sub = animal_bp.loc[animal_bp["group"].astype(str) == grp]
         means, sems = [], []
         for lab in labels:
-            vals = pd.to_numeric(sub.loc[sub["analysis_label"].astype(str) == lab, "band_power_fraction"], errors="coerce").dropna().to_numpy(float)
+            vals = pd.to_numeric(sub.loc[sub["analysis_label"].astype(str) == lab, val_col], errors="coerce").dropna().to_numpy(float)
             means.append(float(np.mean(vals)) if vals.size else np.nan)
             sems.append(float(np.std(vals, ddof=1) / np.sqrt(vals.size)) if vals.size >= 2 else 0.0)
         ax.bar(base + offsets[gi], means, width=width * 0.85, yerr=sems, color=color, alpha=0.72, label=grp, capsize=3)
     ax.set_xticks(base)
     ax.set_xticklabels(labels, rotation=22, ha="right", fontsize=8.5)
-    ax.set_ylabel("Relative Band Power Fraction (1–100 Hz)")
+    if val_col == "band_power_fraction":
+        ylabel = "Relative Band Power Fraction (1–100 Hz)"
+    elif val_col == "covered_band_power_fraction":
+        ylabel = "Covered-Range Band Power Fraction"
+    else:
+        ylabel = "Band Power (uV^2)"
+    ax.set_ylabel(ylabel)
     ax.set_title("Region-Aware LFP Relative Band Power (Animal-Level)")
     ax.legend(frameon=False, fontsize=8.5)
     ax.spines["top"].set_visible(False)
@@ -496,6 +524,11 @@ def run_region_lfp_coupling(
         write_table_pair(out, "animal_lfp_region_bands", animal_bp)
         write_table_pair(out, "lfp_region_band_statistics", bp_stats)
         write_table_pair(out, "group_x_band_omnibus", omnibus)
+        if pd.to_numeric(animal_bp["band_power_fraction"], errors="coerce").isna().all():
+            alt_bp_col = _select_band_power_metric(animal_bp)
+            if alt_bp_col in animal_bp.columns:
+                bp_abs_stats = inf.compare_groups(animal_bp, value_column=alt_bp_col)
+                write_table_pair(out, "lfp_region_band_abs_statistics", bp_abs_stats)
 
         if ap_parts:
             from ephysflow.lfp import resolve_aperiodic_fit_labels
