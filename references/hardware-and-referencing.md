@@ -3,7 +3,7 @@
 ## 1. Mandatory Hardware-First Gate (`electrode_type`)
 Never infer electrode topology from channel counts or names. Always ask the user first:
 
-> 在选择 spike sorting 和重参考之前，请先确认本批数据的电极类型：`single`（独立单电极）、`microwire`（微丝阵列/多个独立微丝）、`tetrode`（每组四触点）、`silicon_probe`（具有真实空间 geometry 的多触点硅电极），或 `other`。
+> Before configuring spike sorting or re-referencing, please confirm the electrode topology for this dataset: `single` (independent single electrode), `microwire` (microwire array / bundle of independent wires), `tetrode` (4-contact tetrode groups), `silicon_probe` (multi-contact silicon probe with physical spatial geometry), or `other`.
 
 ## 2. Compatible Branches (Never Silently Pick `auto`)
 

@@ -1916,7 +1916,7 @@ def validate_custom_analysis_dir(
                     _warning(
                         "PSEUDOREPLICATION_CAUTION",
                         tbl,
-                        f"CAUTION (潜在伪重复提示): Table has inferential column(s) {inf_present} at sub-animal level "
+                        f"CAUTION (Pseudoreplication Risk): Table has inferential column(s) {inf_present} at sub-animal level "
                         f"({sub_desc}). Sub-animal statistics are retained for exploratory sensitivity, but observations "
                         "within the same animal are non-independent — interpret p/q values with caution alongside "
                         "animal-level summaries.",

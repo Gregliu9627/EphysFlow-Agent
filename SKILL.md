@@ -1,11 +1,11 @@
 ---
 name: ephysflow-agent
-description: AI research agent for in-vivo electrophysiology (Plexon .plx/.pl2, SpikeGLX, Open Ephys, NWB, Intan, Blackrock, Neuralynx, EDF, binary/npy; single electrodes, microwires, tetrodes, and 64-384ch silicon probes). Powered by the locked scientific core `ephysflow>=2.0.0` (zero algorithm fork). Use for Chinese or English requests involving 在体电生理分析、Spike Sorting、电极拓扑与CAR/CMR重参考、工频与漂移质控、SUA人工波形审核闭环、重复刺激敏化/适应动力学、药理阶段滑窗分析、脑区LFP频谱与1/f分解、无偏连接性wPLI/PPC/orth-AEC、Spike-Field PPC与前向因果相位分析.
+description: AI research agent for in-vivo electrophysiology (Plexon .plx/.pl2, SpikeGLX, Open Ephys, NWB, Intan, Blackrock, Neuralynx, EDF, binary/npy; single electrodes, microwires, tetrodes, and 64-384ch silicon probes). Powered by the locked scientific core `ephysflow>=2.0.1` (zero algorithm fork). Use for requests in any language involving in-vivo electrophysiology analysis, spike sorting, electrode topology and explicit CAR/CMR referencing, mains line-noise and drift QC, mandatory human SUA waveform curation, repeated-stimulus adaptation/sensitization kinetics, pharmacological phase sliding-window dynamics, region-aware LFP spectral and 1/f decomposition, unbiased connectivity (debiased wPLI, PPC, orthogonalized AEC), Spike-Field PPC, and strictly causal pre-onset phase analysis.
 ---
 
 # EphysFlow Agent (`ephysflow-agent`)
 
-This skill pairs **deterministic, bit-identical upstream signal processing** (via the locked core package `ephysflow>=2.0.0`) with **bespoke, study-design-aware downstream modeling** built strictly on invariant-enforcing primitives (`ephysflow.downstream`, including `CustomAnalysisWriter`).
+This skill pairs **deterministic, bit-identical upstream signal processing** (via the locked core package `ephysflow>=2.0.1`) with **bespoke, study-design-aware downstream modeling** built strictly on invariant-enforcing primitives (`ephysflow.downstream`, including `CustomAnalysisWriter`).
 
 > **Zero-Fork Rule**: Never write ad-hoc raw-signal filtering, homemade spike sorters, or unmasked rate calculations. Upstream always runs through `ephys` (`ephysflow.cli`) to produce a SHA-256-locked `derivatives/bundle_lock.json` (which also locks `lfp_trace_1khz.npz`, `lfp_epoch_band_power`, `spike_field_ppc`, and optional `channel_mua_*`). All personalized downstream scripts must consume `load_canonical_bundle()` and `ephysflow.downstream` primitives, write atomically with `CustomAnalysisWriter`, then pass `scripts/validate_custom_analysis.py --script <script.py>`.
 
