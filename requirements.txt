@@ -1,3 +1,4 @@
-ephysflow>=2.0.1
+ephysflow>=2.0.2,<2.1.0
 matplotlib>=3.8
 statsmodels>=0.14
+mountainsort5>=0.5.8

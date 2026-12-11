@@ -1,10 +1,10 @@
 # EphysFlow-Agent
 
-**Version 2.0.1** · MIT License · Companion AI Research Skill for [`EphysFlow`](https://github.com/Gregliu9627/EphysFlow)
+**Version 2.0.2** · MIT License · Companion AI Research Skill for [`EphysFlow`](https://github.com/Gregliu9627/EphysFlow)
 
 **EphysFlow-Agent** is a general-purpose **AI Research Agent Skill** for reproducible in-vivo extracellular electrophysiology across all major acquisition formats (Plexon `.plx`/`.pl2`, SpikeGLX `*.ap.bin`/`*.lf.bin`, Open Ephys, NWB `.nwb`, Intan `.rhd`/`.rhs`, Blackrock `.ns1`–`.ns6`, Neuralynx `.ncs`, SpikeGadgets `.rec`, EDF/BDF, and raw `.npy`/`.bin`/`.dat`) and probe geometries (single electrodes, microwire arrays, tetrodes, and high-density 64–384 channel silicon probes).
 
-Point your AI coding assistant (**Claude Code**, **Codex CLI**, **Cursor**, or **Antigravity**) at a raw recordings directory and describe your experimental design. Powered by the locked scientific core [`EphysFlow`](https://github.com/Gregliu9627/EphysFlow) (`ephysflow>=2.0.1`), the agent guides explicit hardware topology confirmation, streaming QC and mains/drift diagnostics, continuous-timeline tapered spike sorting, **mandatory human SUA waveform curation** (`cohort_unit_review.html`), SHA-256 bundle freezing (`bundle_lock.json`), and bespoke downstream modeling audited by an independent statistical exit validator.
+Point your AI coding assistant (**Claude Code**, **Codex CLI**, **Cursor**, or **Antigravity**) at a raw recordings directory and describe your experimental design. Powered by the locked scientific core [`EphysFlow`](https://github.com/Gregliu9627/EphysFlow) (`ephysflow>=2.0.2`), the agent guides explicit hardware topology confirmation, streaming QC and mains/drift diagnostics, continuous-timeline tapered spike sorting, **mandatory human SUA waveform curation** (`cohort_unit_review.html`), SHA-256 bundle freezing (`bundle_lock.json`), and bespoke downstream modeling audited by an independent statistical exit validator.
 
 ---
 
@@ -31,6 +31,7 @@ git clone https://github.com/Gregliu9627/EphysFlow-Agent.git
 ln -s /path/to/EphysFlow-Agent ~/.agents/skills/ephysflow-agent
 # Claude Code : ln -s /path/to/EphysFlow-Agent ~/.claude/skills/ephysflow-agent
 # Codex CLI   : ln -s /path/to/EphysFlow-Agent ~/.codex/skills/ephysflow-agent
+# Cursor      : ln -s /path/to/EphysFlow-Agent ~/.cursor/skills/ephysflow-agent
 ```
 
 ---

@@ -1,23 +1,25 @@
-# Animal-Level Statistics, Small-N Power Diagnostics & Publication Figures Guide
+# Animal-Level Statistics, Hotelling GEE F-Tests, Small-N Power & Publication Figures Guide
 
 ## 1. Statistical Contracts (`SubjectInferenceEngine`)
 1. **Animal-level primary inference + retained sub-animal exploratory sensitivity with mandatory caution**:
    - **Primary (recommended)**: Aggregate `entity -> recording_id -> animal_id` (`level="animal"`, default) so biological replicates (`animal_id`) are strictly independent.
-   - **Retained sub-animal exploratory mode**: Because small-N in-vivo electrophysiology cohorts can be underpowered at the animal level, sub-animal statistical units (neurons `unit_key`/`unit_id`, electrodes `channel_id`, channel pairs `channel_i`/`channel_j`, or `recording_id`) are **allowed and retained** via `aggregate_to_inference_units(..., level="entity" | "recording")` or direct sub-animal tables in `compare_groups` / `paired_contrasts` (and `--inference-level both|sub_animal` in `ephys analyze`).
-   - Whenever sub-animal statistical units are tested, `SubjectInferenceEngine` attaches `statistical_unit_level`, `pseudoreplication_caution=True`, and `caution_note`, emits a `UserWarning`, and `validate_custom_analysis.py` passes (`valid=True`) with a non-blocking **`PSEUDOREPLICATION_CAUTION`** warning. Always present these p/q values as exploratory sensitivity results alongside animal-level summaries and highlight within-animal non-independence (pseudoreplication risk).
-2. **Strict 2-stage aggregation (animal-level primary)**: Aggregate `entity -> recording_id` first (using integer sum for `n_entities_aggregated`), then equal-weight `recording_id -> animal_id`.
-3. **Complete 0%-preserving composition grids**: Use `aggregate_composition(..., exclude_labels=("waveform_invalid", "waveform_ambiguous"))` so every `(animal_id, cluster_id)` cell exists with `0.0` for absent clusters while quality sentinels never pollute biological denominators.
-4. **Small-N power gate & nonparametric power diagnostics**:
+   - **Retained sub-animal exploratory mode**: Because small-N in-vivo electrophysiology cohorts can be underpowered at the animal level, sub-animal statistical units (`unit_key`/`unit_id`, `channel_id`, channel pairs, or `recording_id`) are retained via `aggregate_to_inference_units(..., level="entity" | "recording")` or `--inference-level sub_animal|both` in `ephys analyze` (`both` emits animal + sub-animal statistics; `sub_animal` emits sub-animal inferential tables alongside descriptive animal summaries).
+   - Whenever sub-animal statistical units are tested, `SubjectInferenceEngine` attaches `statistical_unit_level`, `pseudoreplication_caution=True`, `caution_note` (including `low_biological_animal_n` when `< 2` groups have `>= 2` distinct animals), emits a `UserWarning`, and `validate_custom_analysis.py` recomputes the sub-animal p/q values against the sub-animal summary table while emitting a non-blocking **`PSEUDOREPLICATION_CAUTION`** warning.
+2. **Strict 2-stage aggregation (animal-level primary)**: Aggregate `entity -> recording_id` first (integer sum for `n_entities_aggregated`), then equal-weight `recording_id -> animal_id`.
+3. **Complete 0%-preserving composition grids**: Use `aggregate_composition(unit_assignments, cluster_column=..., exclude_labels=("waveform_invalid", "waveform_ambiguous"))` so every `(animal_id, cluster_id)` cell exists with `0.0` for absent clusters while quality sentinels NEVER leak into biological denominators or BH-FDR tests.
+4. **Small-N power gate, exact small-sample tests & per-arm BH-FDR**:
    - Below `minimum_n_for_test` (default `6`), report descriptive effect sizes with `p_value = NaN` and `test_status = descriptive_underpowered`.
-   - Every statistical table reports `sd`, `sem`, `iqr`, `ci95_low`, `ci95_high`, **`min_achievable_p_value`**, and **`alpha_0p05_achievable`** (explicitly flagging e.g. 3 vs 3 Mann-Whitney where minimum exact p = `0.10 > 0.05`!).
-   - Under `paired` 2-group comparisons, `mean_A` and `mean_B` are computed on the exact shared-animal cohort so `mean_B - mean_A == effect_size`; `paired_contrasts` is strictly stratified by `group` under both independent and paired designs.
-5. **Single primary test + BH-FDR**: Emit one prespecified primary test per family and report `fdr_q_value`.
-6. **Finite-sample repeated-factor omnibus**:
-   - `N < 6`: `descriptive_underpowered`.
+   - Exact rank-sum permutation for Mann-Whitney (`C(n1+n2, n1) <= 5000`, preventing tie normal-approximation leaks so 3 vs 3 with ties gives exact `p = 0.10`, never `0.0495`) and exact $2^n$ signed-rank permutation for Wilcoxon (`nz <= 15`, exact with zeros and ties across SciPy 1.11–1.18+).
+   - Every statistical table reports `sd`, `sem`, `iqr`, `ci95_low`, `ci95_high`, **`min_achievable_p_value`**, and **`alpha_0p05_achievable`** across 2-group AND `>2`-group comparisons (`kruskal_wallis`, `friedman_repeated`, `one_way_anova`). `reports.py` flags small-sample power notes ONLY on `tested*` rows (never descriptive-only rows).
+   - Under `paired` designs (`>= 2` crossover conditions supported; partial session attrition is a warning when `>= 2` complete animals remain), `mean_<g>` and all per-group descriptives are computed on the exact shared complete-case cohort for both 2-group paired tests AND `>2`-group `friedman_repeated` (with `n_unpaired_dropped` and Kendall's $W$ effect size).
+   - `paired_contrasts` computes `comp_label - ref_label` for each `(ref_label, comp_label)` tuple, is strictly stratified by `group`, and applies **per-group-arm BH-FDR** (`fdr_scope="within_group"`, default; or `"global"`) when multiple treatment arms are present.
+5. **Single primary test + BH-FDR**: Emit one prespecified primary test per family (`--primary-test` selectable in `ephys analyze` and all 3 playbooks) and report `fdr_q_value`.
+6. **Finite-sample repeated-factor omnibus (`repeated_factor_omnibus`)**:
+   - `N < minimum_n_for_test`: `descriptive_underpowered`.
    - `paired` 2 × M within-subject: exact enumeration of all $2^N$ sign flips ($2^N \le 5000$), else Monte Carlo sign flips.
-   - `independent` `6 <= N < 10`: exact animal permutation ($\binom{N}{n_1} \le 5000$), else Monte Carlo.
-   - `independent` `10 <= N < 30`: small-sample finite-cluster $F$ (`df_denom = n_animals - n_groups`, `animal_clustered_GEE_bias_reduced_F`) with explicit `fit.converged` verification; `N >= 30`: `robust` GEE.
+   - `independent` `6 <= N < 10`: exact animal permutation (binomial for 2 groups, exact multinomial enumeration for `>2` groups when `<= 5000`), else Monte Carlo.
+   - `independent` `N >= 10`: **Hotelling-adjusted finite-cluster GEE F-test** (`wald_test(..., use_f=False)`) with `df_cluster = N - G`, `p_within = M - 1`, `df_denom = df_cluster - p_within + 1`, and $F = \frac{W \cdot df_{\text{denom}}}{df_{\text{cluster}} \cdot q}$ (`animal_clustered_GEE_bias_reduced_F` for `10 <= N < 30`, `animal_clustered_GEE_robust_F` for `N >= 30`) requiring `df_denom >= 4`, `q < df_cluster`, and `fit.converged` (falling back cleanly to animal permutation otherwise).
 
 ## 2. Publication Figures & Exit-Contract Manifest
-- Use `CustomAnalysisWriter` to atomically pair `.parquet` + `.csv` source tables, non-empty `figures/*.png`/`*.svg`, `produced_files`, `output_fingerprints`, `script_path`, and `bundle_lock.json` SHA-256 in `run_manifest.json`.
-- Validate EVERY custom directory (and optionally `--script <custom.py>` for Zero-Fork AST auditing) with `scripts/validate_custom_analysis.py` before reporting results.
+- Use `CustomAnalysisWriter(..., script_path=Path(__file__).resolve())` to atomically pair `.parquet` + `.csv` source tables, non-empty `figures/*.png`/`*.svg`, POSIX `produced_files`, `output_fingerprints`, `script_path`, and `bundle_lock.json` SHA-256 in `run_manifest.json`.
+- Validate EVERY custom directory (with `--script <custom.py> --require-script` for hardened Zero-Fork AST auditing including local sibling helper modules, plus independent SciPy/combinatorial math verification) via `scripts/validate_custom_analysis.py` before reporting results.

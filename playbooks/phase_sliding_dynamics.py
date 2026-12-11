@@ -3,32 +3,36 @@
 
 Tiles declared recording epochs (`bundle.epochs`) into mask-audited sliding
 windows via `ExposureClock.build_sliding_windows`, computes complete zero-preserving
-SUA rates (using per-unit `mask_key` so one contact's local mask never drops another
-contact's clean window), extracts `t50_onset_s`, `steady_state_rate_hz`, and
-`plateau_iqr_hz` plateau stability per unit and per animal (`SubjectInferenceEngine`),
-and optionally runs Time-Matched Vehicle DiD.
+SUA (or optional MUA fallback) rates using per-unit `mask_key`, extracts `t50_onset_s`,
+`steady_state_rate_hz`, `steady_state_delta_hz`, `plateau_iqr_hz`, `peak_delta_hz`,
+and `t_peak_s` per unit and per animal (`SubjectInferenceEngine`), and optionally
+runs Time-Matched Vehicle DiD.
 """
 
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
 import pandas as pd
 
-from ephysflow.contracts import write_table_pair
 from ephysflow.downstream import (
+    CustomAnalysisWriter,
     ExposureClock,
     SubjectInferenceEngine,
-    bundle_lock_path,
     load_canonical_bundle,
     resolve_ordered_epoch_phases,
     trial_label_sort_key,
     validate_min_valid_fraction,
 )
-from ephysflow.provenance import full_sha256, staged_output_transaction, write_run_manifest
+
+try:
+    from ._common import resolve_entity_trains as _resolve_entity_trains
+except ImportError:
+    from _common import resolve_entity_trains as _resolve_entity_trains  # type: ignore[no-redef]
 
 _LEGACY_OWNED_FILES: tuple[str, ...] = (
     "recording_sua_coverage.parquet",
@@ -58,18 +62,37 @@ _LEGACY_OWNED_FILES: tuple[str, ...] = (
 )
 
 
-def _collect_output_inventory(out: Path) -> tuple[list[str], dict[str, str]]:
-    rels: list[str] = []
-    hashes: dict[str, str] = {}
-    candidates = list(out.glob("*.parquet")) + list(out.glob("*.csv"))
-    fig_dir = out / "figures"
-    if fig_dir.is_dir():
-        candidates.extend(p for p in fig_dir.iterdir() if p.is_file() and p.suffix.lower() in {".png", ".svg", ".pdf"})
-    for p in sorted(candidates):
-        rel = str(p.resolve().relative_to(out.resolve()))
-        rels.append(rel)
-        hashes[rel] = full_sha256(p)
-    return rels, hashes
+def _weighted_mean_finite(vals: np.ndarray, weights: np.ndarray | None = None) -> float:
+    v = np.asarray(vals, dtype=float)
+    fin = np.isfinite(v)
+    if not np.any(fin):
+        return float("nan")
+    if weights is not None:
+        w = np.asarray(weights, dtype=float)
+        ok = fin & np.isfinite(w) & (w > 0.0)
+        if np.any(ok):
+            return float(np.sum(v[ok] * w[ok]) / np.sum(w[ok]))
+    return float(np.mean(v[fin]))
+
+
+def _interp_crossing_time(t_rel: np.ndarray, deltas: np.ndarray, target: float, positive: bool) -> float:
+    crossed = (
+        np.flatnonzero(np.isfinite(deltas) & (deltas >= target))
+        if positive
+        else np.flatnonzero(np.isfinite(deltas) & (deltas <= target))
+    )
+    if not crossed.size:
+        return float("nan")
+    idx = int(crossed[0])
+    if idx >= 1 and np.isfinite(deltas[idx - 1]) and np.isfinite(deltas[idx]):
+        d0 = float(deltas[idx - 1])
+        d1 = float(deltas[idx])
+        opposite = (d0 < target) if positive else (d0 > target)
+        denom = d1 - d0
+        if opposite and abs(denom) > 1e-12:
+            frac = float(np.clip((target - d0) / denom, 0.0, 1.0))
+            return float(max(0.0, float(t_rel[idx - 1]) + frac * float(t_rel[idx] - t_rel[idx - 1])))
+    return float(max(0.0, t_rel[idx]))
 
 
 def _compute_unit_kinetics(grp: pd.DataFrame, baseline_phase: str, treatment_phase: str) -> dict[str, Any]:
@@ -77,72 +100,120 @@ def _compute_unit_kinetics(grp: pd.DataFrame, baseline_phase: str, treatment_pha
     base = ordered.loc[ordered["phase"].astype(str) == str(baseline_phase)]
     trt = ordered.loc[ordered["phase"].astype(str) == str(treatment_phase)]
 
-    base_rates = pd.to_numeric(base["firing_rate_hz"], errors="coerce").dropna().to_numpy(float)
-    base_mean = float(np.mean(base_rates)) if base_rates.size else np.nan
+    base_rates = pd.to_numeric(base["firing_rate_hz"], errors="coerce").to_numpy(float)
+    base_w = (
+        pd.to_numeric(base["valid_duration_s"], errors="coerce").to_numpy(float)
+        if "valid_duration_s" in base.columns
+        else None
+    )
+    base_mean = _weighted_mean_finite(base_rates, base_w)
     if trt.empty:
         return {
             "baseline_mean_rate_hz": base_mean,
             "steady_state_rate_hz": np.nan,
             "steady_state_delta_hz": np.nan,
             "t50_onset_s": np.nan,
+            "t50_peak_onset_s": np.nan,
             "plateau_iqr_hz": np.nan,
+            "peak_delta_hz": np.nan,
+            "t_peak_s": np.nan,
         }
 
-    t_onset = float(trt["start_s"].min())
-    t_rel = (0.5 * (trt["start_s"].to_numpy(float) + trt["stop_s"].to_numpy(float))) - t_onset
+    t_starts = trt["start_s"].to_numpy(float)
+    t_stops = trt["stop_s"].to_numpy(float)
+    t_onset = float(np.min(t_starts))
+    t_rel = (0.5 * (t_starts + t_stops)) - t_onset
     r_trt = pd.to_numeric(trt["firing_rate_hz"], errors="coerce").to_numpy(float)
+    w_trt = (
+        pd.to_numeric(trt["valid_duration_s"], errors="coerce").to_numpy(float)
+        if "valid_duration_s" in trt.columns
+        else None
+    )
     n_t = len(r_trt)
-    tail_idx = max(0, (2 * n_t) // 3)
-    tail_k = min(n_t, max(2, n_t // 3)) if n_t >= 2 else 0
 
-    ss_vals = r_trt[tail_idx:]
-    ss_rate = float(np.nanmean(ss_vals)) if np.isfinite(ss_vals).any() else np.nan
+    # Unified tail window slice for BOTH steady_state_rate_hz and plateau_iqr_hz!
+    tail_k = min(n_t, max(2, n_t // 3)) if n_t >= 2 else n_t
+    tail_idx = max(0, n_t - tail_k)
+    ss_vals = r_trt[tail_idx:] if tail_k > 0 else np.empty(0, dtype=float)
+    ss_w = w_trt[tail_idx:] if (w_trt is not None and tail_k > 0) else None
+    tail_fin = ss_vals[np.isfinite(ss_vals)]
+
+    ss_rate = _weighted_mean_finite(ss_vals, ss_w)
     ss_delta = float(ss_rate - base_mean) if (np.isfinite(ss_rate) and np.isfinite(base_mean)) else np.nan
-
-    # Plateau stability: IQR of firing rate across the tail windows (NaN when < 2 finite windows; never fake 0.0!)
-    tail_plat = r_trt[-tail_k:] if tail_k > 0 else np.empty(0, dtype=float)
-    tail_fin = tail_plat[np.isfinite(tail_plat)]
     plateau_iqr = (
         float(np.percentile(tail_fin, 75) - np.percentile(tail_fin, 25))
         if tail_fin.size >= 2
         else np.nan
     )
 
-    # T50 onset latency: 3-point median-smoothed crossing of >= 50% steady-state shift (suppressing 1-bin spikes)
+    # Dynamic odd median filter width: 3 when non-overlapping (window_s <= step_s), and scales
+    # with overlap factor `ceil(window_s / step_s)` when overlapping windows smear a 1-window spike
+    # across multiple adjacent steps!
+    k_med = 3
+    if n_t >= 3:
+        win_w = float(np.median(t_stops - t_starts))
+        diffs_st = np.diff(t_starts)
+        pos_steps = diffs_st[np.isfinite(diffs_st) & (diffs_st > 1e-9)]
+        if pos_steps.size > 0 and np.isfinite(win_w):
+            step_w = float(np.median(pos_steps))
+            if win_w > step_w + 1e-6:
+                k_req = max(3, 2 * int(math.ceil(win_w / step_w)) + 1)
+                max_odd = n_t if (n_t % 2 == 1) else max(3, n_t - 1)
+                k_med = min(max_odd, k_req)
+    half_k = k_med // 2
+    fin_trt_idx = np.flatnonzero(np.isfinite(r_trt))
+    use_smoothed = bool(n_t >= k_med and fin_trt_idx.size >= k_med)
+    if use_smoothed:
+        r_eff = np.full(n_t, np.nan, dtype=float)
+        first_fin = float(r_trt[fin_trt_idx[0]])
+        last_fin = float(r_trt[fin_trt_idx[-1]])
+        padded = np.concatenate(
+            [
+                np.full(half_k, first_fin, dtype=float),
+                r_trt,
+                np.full(half_k, last_fin, dtype=float),
+            ]
+        )
+        for wi in range(n_t):
+            if not np.isfinite(r_trt[wi]):
+                continue
+            seg_w = padded[wi : wi + k_med]
+            seg_fin = seg_w[np.isfinite(seg_w)]
+            if seg_fin.size > 0:
+                r_eff[wi] = float(np.median(seg_fin))
+    else:
+        r_eff = r_trt.copy()
+
     t50 = np.nan
     if np.isfinite(ss_delta) and abs(ss_delta) >= 0.05 and np.isfinite(base_mean):
-        r_smooth = r_trt.copy()
-        if np.count_nonzero(np.isfinite(r_trt)) >= 3 and n_t >= 3:
-            for wi in range(n_t):
-                lo_i = max(0, wi - 1)
-                hi_i = min(n_t, wi + 2)
-                seg_w = r_trt[lo_i:hi_i]
-                seg_fin = seg_w[np.isfinite(seg_w)]
-                if seg_fin.size > 0:
-                    r_smooth[wi] = float(np.median(seg_fin))
-        half_target = 0.5 * ss_delta
-        for cand_r in (r_smooth, r_trt):
-            deltas = cand_r - base_mean
-            if ss_delta > 0:
-                crossed = np.flatnonzero(np.isfinite(deltas) & (deltas >= half_target))
-            else:
-                crossed = np.flatnonzero(np.isfinite(deltas) & (deltas <= half_target))
-            if crossed.size:
-                t50 = float(max(0.0, t_rel[int(crossed[0])]))
-                break
+        t50 = _interp_crossing_time(t_rel, r_eff - base_mean, 0.5 * ss_delta, ss_delta > 0.0)
+
+    peak_delta = np.nan
+    t_peak = np.nan
+    t50_peak = np.nan
+    if np.isfinite(base_mean):
+        deltas_pk = r_eff - base_mean
+        fin_pk = np.flatnonzero(np.isfinite(deltas_pk))
+        if fin_pk.size > 0:
+            best_i = int(fin_pk[int(np.argmax(np.abs(deltas_pk[fin_pk])))])
+            peak_delta = float(deltas_pk[best_i])
+            t_peak = float(max(0.0, t_rel[best_i]))
+            if np.isfinite(peak_delta) and abs(peak_delta) >= 0.05:
+                t50_peak = _interp_crossing_time(t_rel, deltas_pk, 0.5 * peak_delta, peak_delta > 0.0)
 
     return {
         "baseline_mean_rate_hz": base_mean,
         "steady_state_rate_hz": ss_rate,
         "steady_state_delta_hz": ss_delta,
         "t50_onset_s": t50,
+        "t50_peak_onset_s": t50_peak,
         "plateau_iqr_hz": plateau_iqr,
+        "peak_delta_hz": peak_delta,
+        "t_peak_s": t_peak,
     }
 
 
-def _render_sliding_figure(out_dir: Path, animal_bins: pd.DataFrame) -> list[str]:
-    fig_dir = out_dir / "figures"
-    fig_dir.mkdir(parents=True, exist_ok=True)
+def _save_sliding_figure(writer: CustomAnalysisWriter, animal_bins: pd.DataFrame) -> list[str]:
     if animal_bins.empty:
         return []
     import matplotlib
@@ -156,32 +227,33 @@ def _render_sliding_figure(out_dir: Path, animal_bins: pd.DataFrame) -> list[str
     x_map = {lab: i for i, lab in enumerate(labels)}
 
     fig, ax = plt.subplots(figsize=(7.2, 4.2), dpi=180)
-    for gi, grp in enumerate(groups):
-        color = palette[gi % len(palette)]
-        sub = animal_bins.loc[animal_bins["group"].astype(str) == grp]
-        gx, meds = [], []
-        for lab in labels:
-            vals = pd.to_numeric(sub.loc[sub["analysis_label"].astype(str) == lab, "firing_rate_hz"], errors="coerce").dropna().to_numpy(float)
-            if vals.size:
-                gx.append(x_map[lab])
-                meds.append(float(np.median(vals)))
-        if gx:
-            ax.plot(gx, meds, marker="o", linewidth=2.0, color=color, label=f"{grp} (median)")
-    ax.set_xticks(range(len(labels)))
-    ax.set_xticklabels(labels, rotation=25, ha="right", fontsize=8)
-    ax.set_ylabel("Firing Rate (Hz)")
-    ax.set_title("Sliding-Window Phase Dynamics (Animal-Level)")
-    ax.legend(frameon=False, fontsize=8.5)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    fig.tight_layout()
-    saved = []
-    for ext in ("png", "svg"):
-        p = fig_dir / f"phase_sliding_dynamics.{ext}"
-        fig.savefig(p)
-        saved.append(str(p))
-    plt.close(fig)
-    return saved
+    try:
+        for gi, grp in enumerate(groups):
+            color = palette[gi % len(palette)]
+            sub = animal_bins.loc[animal_bins["group"].astype(str) == grp]
+            gx, meds = [], []
+            for lab in labels:
+                vals = pd.to_numeric(
+                    sub.loc[sub["analysis_label"].astype(str) == lab, "firing_rate_hz"], errors="coerce"
+                ).dropna().to_numpy(float)
+                if vals.size:
+                    gx.append(x_map[lab])
+                    meds.append(float(np.median(vals)))
+            if gx:
+                ax.plot(gx, meds, marker="o", linewidth=2.0, color=color, label=f"{grp} (median)")
+        ax.set_xticks(range(len(labels)))
+        ax.set_xticklabels(labels, rotation=25, ha="right", fontsize=8)
+        ax.set_ylabel("Firing Rate (Hz)")
+        ax.set_title("Sliding-Window Phase Dynamics (Animal-Level)")
+        ax.legend(frameon=False, fontsize=8.5)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        fig.tight_layout()
+        saved_paths = writer.save_figure("phase_sliding_dynamics", fig, formats=("png", "svg"), dpi=180, close=True)
+        return [str((writer.output_dir / "figures" / p.name).resolve()) for p in saved_paths]
+    except Exception:
+        plt.close(fig)
+        raise
 
 
 def run_phase_sliding_dynamics(
@@ -196,6 +268,8 @@ def run_phase_sliding_dynamics(
     vehicle_arm: str | None = None,
     treatment_arm: str | None = None,
     minimum_n_for_test: int = 6,
+    primary_test: str = "auto",
+    use_mua_fallback: bool = False,
 ) -> dict[str, Any]:
     if isinstance(window_s, bool) or not np.isfinite(float(window_s)) or float(window_s) <= 0.0:
         raise ValueError(f"window_s must be finite and positive; got {window_s!r}.")
@@ -230,27 +304,45 @@ def run_phase_sliding_dynamics(
             raise ValueError(f"--vehicle-arm and --treatment-arm must be distinct; both were {norm_v_arm!r}.")
     final_out = Path(output_dir).expanduser().resolve()
 
-    with staged_output_transaction(final_out, legacy_owned_files=_LEGACY_OWNED_FILES) as stage_out:
+    run_cfg = {
+        "window_s": valid_win_s,
+        "step_s": valid_step_s if valid_step_s is not None else valid_win_s,
+        "min_valid_fraction": valid_mvf,
+        "baseline_phase": phases[0] if phases else None,
+        "treatment_phase": phases[1] if len(phases) >= 2 else None,
+        "vehicle_arm": norm_v_arm,
+        "treatment_arm": norm_t_arm,
+        "minimum_n_for_test": minimum_n_for_test,
+        "primary_test": str(primary_test),
+        "use_mua_fallback": bool(use_mua_fallback),
+    }
+
+    with CustomAnalysisWriter(
+        bundle,
+        final_out,
+        command="playbook:phase_sliding_dynamics",
+        config=run_cfg,
+        script_path=Path(__file__).resolve(),
+        legacy_owned_files=_LEGACY_OWNED_FILES,
+    ) as writer:
         unit_parts: list[pd.DataFrame] = []
         unit_phase_parts: list[pd.DataFrame] = []
         kinetics_rows: list[dict[str, Any]] = []
         coverage_rows: list[dict[str, Any]] = []
         zero_sua_recs: list[str] = []
+        mua_fallback_recs: list[str] = []
         declared_windows_by_rec: dict[str, list[str]] = {}
         last_empty_schema: pd.DataFrame | None = None
 
         for rid in bundle.recording_ids:
             clock = ExposureClock.from_bundle(bundle, rid, domain="WBC")
-            units_df = bundle.curated_units(rid)
-            mk_map = (
-                dict(zip(units_df["unit_key"].astype(str), units_df["mask_key"].astype(str)))
-                if not units_df.empty and "mask_key" in units_df.columns
-                else {}
-            )
-            trains = bundle.unit_spike_trains(rid)
-            n_units_rec = len(trains)
-            if n_units_rec == 0:
+            sua_trains = bundle.unit_spike_trains(rid)
+            if not sua_trains:
                 zero_sua_recs.append(rid)
+            trains, mk_map, src_kind = _resolve_entity_trains(bundle, rid, use_mua_fallback=use_mua_fallback)
+            if src_kind == "mua_fallback":
+                mua_fallback_recs.append(rid)
+            n_units_rec = len(trains)
 
             rec_ep = bundle.epochs.loc[bundle.epochs["recording_id"].astype(str) == rid].sort_values(["start_s", "stop_s"])
             # Exact non-overlapping epoch exposure per unit & phase (never double-counting overlapping sliding bins!)
@@ -299,7 +391,10 @@ def run_phase_sliding_dynamics(
                             }
                         )
                     if p_rows_rec:
-                        unit_phase_parts.append(pd.DataFrame(p_rows_rec))
+                        p_df = pd.DataFrame(p_rows_rec)
+                        if use_mua_fallback or src_kind == "mua_fallback":
+                            p_df["entity_type"] = "channel_mua" if src_kind == "mua_fallback" else "sua"
+                        unit_phase_parts.append(p_df)
             win_parts = []
             phase_bin_counts: dict[str, int] = {}
             for ep_idx, ep in enumerate(rec_ep.itertuples(index=False), start=1):
@@ -323,9 +418,9 @@ def run_phase_sliding_dynamics(
             coverage_rows.append(
                 {
                     "recording_id": rid,
-                    "n_curated_sua_units": int(n_units_rec),
+                    "n_curated_sua_units": int(len(sua_trains)),
                     "n_sliding_windows": int(sum(len(w) for w in win_parts)),
-                    "has_analyzable_sua": bool(n_units_rec > 0),
+                    "has_analyzable_sua": bool(len(sua_trains) > 0),
                 }
             )
             if not win_parts:
@@ -340,19 +435,27 @@ def run_phase_sliding_dynamics(
                 entity_column="unit_key",
                 window_id_column="window_id",
                 mask_key_by_entity=mk_map,
+                min_valid_fraction=valid_mvf,
             )
             measured = measured.merge(
                 all_w[["window_id", "parent_epoch_id", "bin_label"]],
                 on="window_id",
                 how="left",
             )
+            if use_mua_fallback or src_kind == "mua_fallback":
+                measured = measured.assign(entity_type="channel_mua" if src_kind == "mua_fallback" else "sua")
             if not measured.empty:
                 unit_parts.append(measured)
                 if len(phases) >= 2:
                     for uk, ugrp in measured.groupby("unit_key", sort=False):
                         kin = _compute_unit_kinetics(ugrp, phases[0], phases[1])
                         kinetics_rows.append(
-                            {"recording_id": rid, "unit_key": str(uk), "kinetics_scope": f"{phases[1]}_vs_{phases[0]}", **kin}
+                            {
+                                "recording_id": rid,
+                                "unit_key": str(uk),
+                                "kinetics_scope": f"{phases[1]}_vs_{phases[0]}",
+                                **kin,
+                            }
                         )
             else:
                 last_empty_schema = measured
@@ -423,14 +526,24 @@ def run_phase_sliding_dynamics(
         animal_kin = inf.aggregate_to_inference_units(unit_kin_df, label_column="kinetics_scope") if not unit_kin_df.empty else pd.DataFrame()
 
         contrasts = [(phases[0], p) for p in phases[1:]] if len(phases) >= 2 else []
+        pt_norm_pb2 = str(primary_test or "auto").strip().lower()
+        paired_pt_pb2 = "paired_t" if pt_norm_pb2 in {"parametric", "paired_t"} else "wilcoxon_paired"
         paired_stats = (
-            inf.paired_contrasts(animal_phases, contrasts, value_column="firing_rate_hz")
+            inf.paired_contrasts(
+                animal_phases, contrasts, value_column="firing_rate_hz", primary_test=paired_pt_pb2
+            )
             if (contrasts and not animal_phases.empty)
-            else pd.DataFrame(columns=["group", "contrast", "endpoint", "n_pairs", "mean_paired_delta", "median_paired_delta", "p_value", "fdr_q_value", "test_status"])
+            else pd.DataFrame(
+                columns=["group", "contrast", "endpoint", "n_pairs", "mean_paired_delta", "median_paired_delta", "p_value", "fdr_q_value", "test_status"]
+            )
         )
-        kin_stats = inf.compare_groups(animal_kin, value_column="t50_onset_s") if not animal_kin.empty else pd.DataFrame()
+        kin_stats = (
+            inf.compare_groups(animal_kin, value_column="t50_onset_s", primary_test=primary_test)
+            if not animal_kin.empty
+            else pd.DataFrame()
+        )
         ss_delta_stats = (
-            inf.compare_groups(animal_kin, value_column="steady_state_delta_hz")
+            inf.compare_groups(animal_kin, value_column="steady_state_delta_hz", primary_test=primary_test)
             if (not animal_kin.empty and "steady_state_delta_hz" in animal_kin.columns)
             else pd.DataFrame()
         )
@@ -446,61 +559,61 @@ def run_phase_sliding_dynamics(
                 treatment_arm=norm_t_arm,
             )
 
-        write_table_pair(stage_out, "recording_sua_coverage", coverage_df)
-        write_table_pair(stage_out, "unit_sliding_window_rates", unit_win_df)
-        write_table_pair(stage_out, "animal_sliding_timecourse", animal_bins)
+        writer.write_table("recording_sua_coverage", coverage_df)
+        writer.write_table("unit_sliding_window_rates", unit_win_df)
+        writer.write_table("animal_sliding_timecourse", animal_bins)
         if not unit_phase_df.empty:
-            write_table_pair(stage_out, "unit_phase_summary", unit_phase_df)
-        write_table_pair(stage_out, "animal_phase_summary", animal_phases)
-        write_table_pair(stage_out, "phase_paired_statistics", paired_stats)
+            writer.write_table("unit_phase_summary", unit_phase_df)
+        writer.write_table("animal_phase_summary", animal_phases)
+        writer.write_table("phase_paired_statistics", paired_stats)
         if not unit_kin_df.empty:
-            write_table_pair(stage_out, "unit_phase_kinetics", unit_kin_df)
-            write_table_pair(stage_out, "animal_phase_kinetics", animal_kin)
-            write_table_pair(stage_out, "kinetics_group_statistics", kin_stats)
+            writer.write_table("unit_phase_kinetics", unit_kin_df)
+            writer.write_table("animal_phase_kinetics", animal_kin)
+            writer.write_table("kinetics_group_statistics", kin_stats)
             if not ss_delta_stats.empty:
-                write_table_pair(stage_out, "steady_state_delta_statistics", ss_delta_stats)
+                writer.write_table("steady_state_delta_statistics", ss_delta_stats)
         if not did_stats.empty:
-            write_table_pair(stage_out, "vehicle_did_statistics", did_stats)
+            writer.write_table("vehicle_did_statistics", did_stats)
 
-        _render_sliding_figure(stage_out, animal_bins)
-        prod_files, out_hashes = _collect_output_inventory(stage_out)
-        final_figs = [str(final_out / rel) for rel in prod_files if rel.startswith("figures/")]
-        write_run_manifest(
-            stage_out / "run_manifest.json",
-            command="playbook:phase_sliding_dynamics",
-            inputs=[bundle.lock_path],
-            config={
-                "window_s": valid_win_s,
-                "step_s": valid_step_s if valid_step_s is not None else valid_win_s,
-                "min_valid_fraction": valid_mvf,
-                "baseline_phase": phases[0] if phases else None,
-                "treatment_phase": phases[1] if len(phases) >= 2 else None,
-                "vehicle_arm": norm_v_arm,
-                "treatment_arm": norm_t_arm,
-                "minimum_n_for_test": minimum_n_for_test,
-            },
-            extra={
-                "declared_windows_by_recording": declared_windows_by_rec,
-                "expected_analysis_labels": phases if not animal_phases.empty else [],
-                "zero_sua_recordings": zero_sua_recs,
-                "n_curated_units_total": int(coverage_df["n_curated_sua_units"].sum()) if not coverage_df.empty else 0,
-                "has_kinetics": not unit_kin_df.empty,
-                "kinetics_t50_caution": (
-                    "t50_onset_s in unperturbed control/vehicle arms reflects spontaneous drift crossing time; "
-                    "use steady_state_delta_hz (steady_state_delta_statistics) as the primary effect-magnitude endpoint."
-                ),
-                "has_vehicle_did": not did_stats.empty,
-                "produced_files": prod_files,
-                "output_fingerprints": out_hashes,
-                "figures": final_figs,
-            },
-            pinned_input_fingerprints=bundle.pinned_input_fingerprints,
+        final_figs = _save_sliding_figure(writer, animal_bins)
+        writer.set_extra("declared_windows_by_recording", declared_windows_by_rec)
+        writer.set_extra("expected_analysis_labels", phases if not animal_phases.empty else [])
+        writer.set_extra("zero_sua_recordings", zero_sua_recs)
+        if mua_fallback_recs:
+            writer.set_extra("mua_fallback_recordings", mua_fallback_recs)
+        writer.set_extra(
+            "n_curated_units_total",
+            int(coverage_df["n_curated_sua_units"].sum()) if not coverage_df.empty else 0,
         )
+        writer.set_extra("has_kinetics", not unit_kin_df.empty)
+        if not unit_kin_df.empty and "t50_onset_s" in unit_kin_df.columns:
+            r2g_k = dict(
+                zip(
+                    bundle.recordings["recording_id"].astype(str).str.strip(),
+                    bundle.recordings["group"].astype(str).str.strip(),
+                )
+            )
+            uk_g = unit_kin_df["recording_id"].astype(str).str.strip().map(r2g_k).fillna("unknown")
+            t50_fin = pd.to_numeric(unit_kin_df["t50_onset_s"], errors="coerce").notna()
+            resp_frac_by_grp = {
+                str(g_k): round(float(t50_fin.loc[uk_g == g_k].mean()), 4)
+                for g_k in sorted(set(uk_g.tolist()))
+            }
+            writer.set_extra("t50_responder_fraction_by_group", resp_frac_by_grp)
+        writer.set_extra(
+            "kinetics_t50_caution",
+            "t50_onset_s is conditioned on responder units with |steady_state_delta_hz| >= 0.05 Hz "
+            "(subject to survivorship bias in unperturbed control/vehicle arms; check t50_responder_fraction_by_group "
+            "and use steady_state_delta_hz as the primary effect-magnitude endpoint).",
+        )
+        writer.set_extra("has_vehicle_did", not did_stats.empty)
+
     return {
         "output_dir": str(final_out),
         "phases": phases,
         "n_phases": len(phases),
         "zero_sua_recordings": zero_sua_recs,
+        "mua_fallback_recordings": mua_fallback_recs,
         "has_kinetics": not animal_kin.empty,
         "figures": final_figs,
     }
@@ -513,11 +626,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--window-s", type=float, default=30.0)
     parser.add_argument("--step-s", type=float, default=None)
     parser.add_argument("--min-valid-fraction", type=float, default=0.5)
-    parser.add_argument("--baseline-phase", default=None, help="Explicit baseline/pre-drug phase name (validated against chronological epoch times).")
-    parser.add_argument("--treatment-phase", default=None, help="Explicit treatment/post-drug phase name (validated against chronological epoch times).")
+    parser.add_argument(
+        "--baseline-phase",
+        default=None,
+        help="Explicit baseline/pre-drug phase name (validated against chronological epoch times).",
+    )
+    parser.add_argument(
+        "--treatment-phase",
+        default=None,
+        help="Explicit treatment/post-drug phase name (validated against chronological epoch times).",
+    )
     parser.add_argument("--vehicle-arm", default=None)
     parser.add_argument("--treatment-arm", default=None)
     parser.add_argument("--min-n", type=int, default=6)
+    parser.add_argument("--primary-test", default="auto")
+    parser.add_argument("--use-mua-fallback", action="store_true", default=False)
     args = parser.parse_args(argv)
     run_phase_sliding_dynamics(
         args.derivatives,
@@ -530,6 +653,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         vehicle_arm=args.vehicle_arm,
         treatment_arm=args.treatment_arm,
         minimum_n_for_test=args.min_n,
+        primary_test=args.primary_test,
+        use_mua_fallback=args.use_mua_fallback,
     )
     return 0
 

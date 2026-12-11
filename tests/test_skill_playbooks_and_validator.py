@@ -3601,7 +3601,7 @@ def test_r21_7_8_9_validator_blocks_inf_out_of_scope_coupling_and_tampered_lfp_m
     import sys as _sys
     from unittest.mock import patch as _patch
     empty_reg_bundle = load_canonical_bundle(locked_ephys_derivatives, verify_hashes=True)
-    empty_reg_bundle._regions = pd.DataFrame(columns=["recording_id", "stream_id", "channel_id", "region"])
+    empty_reg_bundle.regions = pd.DataFrame(columns=["recording_id", "stream_id", "channel_id", "region"])
     _val_mod = _sys.modules[validate_custom_analysis_dir.__module__]
     with _patch.object(_val_mod, "load_canonical_bundle", return_value=empty_reg_bundle):
         ok_unm, issues_unm = validate_custom_analysis_dir(out_reg, locked_ephys_derivatives)

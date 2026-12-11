@@ -23,7 +23,7 @@ jobs:
       - name: Install EphysFlow core and test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install "ephysflow>=2.0.1" || pip install "git+https://github.com/Gregliu9627/EphysFlow.git@v2.0.1"
+          pip install "ephysflow>=2.0.2" || pip install "git+https://github.com/Gregliu9627/EphysFlow.git@v2.0.2"
           pip install pytest mountainsort5
 
       - name: Run EphysFlow-Agent test suite
