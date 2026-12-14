@@ -3,9 +3,41 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Mapping, Sequence
 
 import pandas as pd
+
+_WIRE_TOKEN_RE = re.compile(
+    r"^(?P<probe>(?:imec|obx|probe|shank|bank)\d+[_.:-])?"
+    r"(?P<stream>wb|wbc|fp|fpl|lfp|lf|spkc|spk|ap|ch|csc|ad)[_-]?0*(?P<num>\d+)$",
+    re.IGNORECASE,
+)
+
+
+def _canonical_wire_token(ch_id: str) -> tuple[str, int] | None:
+    """Return canonical `(probe_prefix, wire_index)` for standard stream-prefixed channel names."""
+    s = str(ch_id).strip()
+    if not s:
+        return None
+    m = _WIRE_TOKEN_RE.match(s)
+    if not m:
+        return None
+    probe = (m.group("probe") or "").strip().lower().rstrip("_.:-")
+    return (probe, int(m.group("num")))
+
+
+def _is_same_physical_wire(ch_a: str, ch_b: str) -> bool:
+    """True when two channel IDs map to the same physical electrode wire (e.g. `WB01` and `FP01`)."""
+    a = str(ch_a).strip()
+    b = str(ch_b).strip()
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    ta = _canonical_wire_token(a)
+    tb = _canonical_wire_token(b)
+    return ta is not None and tb is not None and ta == tb
 
 
 def split_lfp_constituents(ch_id: str, known_channels: set[str]) -> list[str]:
@@ -103,10 +135,18 @@ def select_single_phase_lfp_channel(
         return sorted(cands)[0] if allow_lex_fallback else None
 
     if u_ch:
-        same_ch = [c for c in avail if c == u_ch or u_ch in constituents_by_lfp.get(c, ())]
+        same_ch = [
+            c
+            for c in avail
+            if _is_same_physical_wire(c, u_ch)
+            or any(_is_same_physical_wire(p, u_ch) for p in constituents_by_lfp.get(c, ()))
+        ]
         if same_ch:
-            if u_ch in same_ch:
-                return u_ch, "same_channel"
+            exact_wire = [c for c in same_ch if _is_same_physical_wire(c, u_ch)]
+            if exact_wire:
+                if u_ch in exact_wire:
+                    return u_ch, "same_channel"
+                return sorted(exact_wire)[0], "same_channel"
             return _pick_nearest(same_ch, allow_lex_fallback=True), "same_channel"
     if u_reg and u_reg != "unmapped":
         same_reg = [c for c in avail if lfp_reg_by_ch.get(c, "unmapped") == u_reg]

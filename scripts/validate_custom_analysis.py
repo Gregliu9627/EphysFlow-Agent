@@ -9,6 +9,12 @@ remain 100% backward-compatible.
 
 from __future__ import annotations
 
+import os
+
+_THREADS = os.environ.get("EPHYSFLOW_NATIVE_THREADS", "8")
+for _var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_var, _THREADS)
+
 try:
     from .validator import (
         _ALLOWED_SCIPY_SIGNAL_FUNCS,

@@ -25,7 +25,7 @@ This skill pairs **deterministic, bit-identical upstream signal processing** (vi
 ## 2. Four-Gate Conversational Operating Protocol
 
 ### Gate 1 — Hardware Topology & Study-Design Alignment (Before Compute)
-1. Run `ephys doctor --dir <project>` (checks Python, `statsmodels`, SpikeInterface, sorters, CUDA, disk) and `ephys init --raw-dir <raw_dir> --out <project>` (supports `--file-glob`, SpikeGLX `ap/lf` auto-pairing, Open Ephys folders, and Neuralynx `.ncs` per-folder collapsing) to inspect durations, sampling rates, channel counts, and estimated cache GiB.
+1. Run `ephys doctor --dir <project>` (checks Python, `statsmodels`, SpikeInterface, sorters, CUDA, disk) and `ephys init --raw-dir <raw_dir> --out <project>` (supports repeatable `--raw-dir`, `--jobs` parallel multi-`.plx` inspection, `--file-glob`, SpikeGLX `ap/lf` auto-pairing, Open Ephys folders, and Neuralynx `.ncs` per-folder collapsing) to inspect durations, sampling rates, channel counts, and estimated cache GiB.
 2. **Hardware First (Mandatory)**: Ask the user to explicitly declare `electrode_type` as `single`, `microwire`, `tetrode`, `silicon_probe`, or `other` (NEVER infer from channel count/names), then offer only compatible `sorting_mode` (`per_channel`, `tetrode`, `grouped`) and referencing options (never silently choose `auto`). For `tetrode`, collect every four-contact group inline (`TT1=WB01,WB03,WB05,WB07`). `ephys init` also accepts `--events-csv`, `--epochs-csv`, `--regions-csv`, and `--geometry-csv` (and auto-extracts SpikeGLX `.meta` `~snsGeomMap` into `Geometry` when present).
 3. Confirm study-design declarations before populating the 6-sheet `experiment_sheet.xlsx` (`Recordings`, `Hardware`, `Events`, `Epochs`, `Regions`, `Geometry` — ID and time columns are Text-formatted `@`; enter times as numeric seconds or Text `'05:00'`/`'5m'`, never Excel Time-formatted cells):
    - **Experimental Design**: Explicit `independent` or `paired` (paired supports `>= 2` crossover conditions; never silently default).
@@ -34,13 +34,13 @@ This skill pairs **deterministic, bit-identical upstream signal processing** (vi
    - **Protocol Events & Windows**: Exact `event_name`, PSTH `pre/post`, `baseline`, and `response` windows (seconds), plus `Epochs` (`END` supported) or `Regions`/`Geometry`.
 
 ### Gate 2 — Pre-Sorting QC, Line-Noise & Drift Co-Pilot (Minutes, CPU)
-Run `ephys precheck <project>` (supports repeatable `--recording-id <rid>` and `--skip-completed`), inspect `derivatives/qc_report.html`, `ephys status <project> --json`, `artifact_scan_summary.json`, `line_noise_summary.json`, and `drift_audit_summary.json`, and report:
+Run `ephys precheck <project>` (supports repeatable `--recording-id <rid>`, reuses fresh per-recording caches automatically by default via `--skip-completed`, and accepts `--force` to recompute), inspect `derivatives/qc_report.html`, `ephys status <project> --json`, `artifact_scan_summary.json`, `line_noise_summary.json`, and `drift_audit_summary.json`, and report:
 1. **Channel Health & Closed-Loop Demotion**: Usable channels before/after contact-unique demotion (per-window median-centered broadband + spike-band MAD screening) and shared mask fraction.
 2. **Line Noise & LFP Re-referencing**: Dominant mains frequency (50/60 Hz), prominence (dB), and `volume_conduction_risk`.
 3. **Longitudinal Drift (`drift_audit`)**: Distinguish `STABLE`, `AMPLITUDE_DRIFT_OR_MICROMOTION` (bidirectional per-channel relative `p90` change), `THRESHOLD_NOISE_DRIFT`, and `TRUE_ACTIVITY_RUNDOWN_OR_MODULATION`.
 
 ### Gate 3 — Whole-Recording Tapered Sorting & Mandatory Human SUA Review
-Run `ephys upstream <project>` (supports repeatable `--recording-id <rid>` and `--skip-completed`; verifies `precheck` freshness against `experiment_sheet.xlsx` & `qc`/`lfp` config):
+Run `ephys upstream <project>` (supports repeatable `--recording-id <rid>`, reuses fresh per-recording sorting caches by default via `--skip-completed`, and accepts `--force` to re-sort; verifies `precheck` freshness against `experiment_sheet.xlsx` & `qc`/`lfp` config):
 - When sorting finishes and exports **`derivatives/cohort_unit_review.html`** (one unified browser page for all recordings with keyboard navigation `J`/`K`/`E`/`R`, search, SNR/ISI/spike sorting, recording filter, bulk exclude `usable_responsive`, per-recording `localStorage` autosave, `0 µV` ticks, P2P badge, and `0–25 ms` ISI histogram) plus per-recording `unit_review.html`, **STOP and ask the user to inspect every candidate card, enter their reviewer name, and export `curation_overrides.csv`** (or curate in Phy and pass `--phy-dir <dir> --reviewer <name>`).
 - **Hard Prohibition**: Never fabricate a review CSV, never invent a reviewer name, and never bypass manual curation.
 - Lock the immutable `CanonicalEphysBundle`:
