@@ -91,26 +91,29 @@ def _save_adaptation_figure(
                 xs = [x_idx[str(v)] for v in ordered_a["analysis_label"]]
                 ys = pd.to_numeric(ordered_a["delta_rate_hz"], errors="coerce").to_numpy(float)
                 ax.plot(xs, ys, marker="o" if len(labels) <= 30 else None, alpha=0.28, linewidth=1.0, color=color)
-            gx, means, sems = [], [], []
+            gx, means, sems, counts = [], [], [], []
             for lab in labels:
                 vals = pd.to_numeric(
                     sub.loc[sub["analysis_label"].astype(str) == lab, "delta_rate_hz"], errors="coerce"
                 ).dropna().to_numpy(float)
-                if vals.size:
-                    gx.append(x_idx[lab])
-                    means.append(float(np.mean(vals)))
-                    sems.append(float(np.std(vals, ddof=1) / np.sqrt(vals.size)) if vals.size >= 2 else 0.0)
-            if gx:
+                gx.append(x_idx[lab])
+                counts.append(vals.size)
+                means.append(float(np.mean(vals)) if vals.size else np.nan)
+                sems.append(float(np.std(vals, ddof=1) / np.sqrt(vals.size)) if vals.size >= 2 else np.nan)
+            if any(counts):
                 m_arr, s_arr = np.asarray(means), np.asarray(sems)
+                lo, hi = min(counts), max(counts)
+                n_label = f"n={lo}" if lo == hi else f"n={lo}–{hi}"
                 ax.plot(
                     gx,
                     m_arr,
                     marker="s" if len(labels) <= 30 else None,
                     linewidth=2.2,
                     color=color,
-                    label=f"{grp} (mean ± SEM)",
+                    label=f"{grp} ({n_label})",
                 )
-                ax.fill_between(gx, m_arr - s_arr, m_arr + s_arr, color=color, alpha=0.16)
+                if np.isfinite(s_arr).any():
+                    ax.fill_between(gx, m_arr - s_arr, m_arr + s_arr, color=color, alpha=0.16)
 
         ax.axhline(0.0, color="#64748b", ls="--", lw=0.9)
         if len(labels) <= 20:
@@ -129,7 +132,9 @@ def _save_adaptation_figure(
         ax.legend(frameon=False, fontsize=8.5)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
-        fig.tight_layout()
+        fig.text(0.5, 0.015, "Mean of available animals per trial. Shading shows SEM for n ≥ 2.\n"
+                 "Paired comparisons use complete pairs only.", ha="center", fontsize=8)
+        fig.tight_layout(rect=(0, 0.095, 1, 1))
         saved_paths = writer.save_figure("repeated_stim_adaptation", fig, formats=("png", "svg"), dpi=180, close=True)
         return [str((writer.output_dir / "figures" / p.name).resolve()) for p in saved_paths]
     except Exception:
@@ -328,8 +333,24 @@ def run_repeated_stim_adaptation(
         if not paired_first_last.empty:
             writer.write_table("first_vs_last_trial_paired", paired_first_last)
 
-        final_figs = _save_adaptation_figure(writer, animal_trials, norm_ev_name)
+        from ephysflow.downstream import publication
+
+        final_figs = publication.save(
+            writer, "adaptation", publication.adaptation,
+            trials_df, animal_trials, slopes_df,
+            bundle.recordings, norm_ev_name,
+            sources=["unit_trial_responses", "animal_trial_trajectory"]
+            + (["unit_adaptation_slopes"] if not slopes_df.empty else []),
+        )
+        # Keep the original filenames available to existing notebooks.
+        final_figs += _save_adaptation_figure(writer, animal_trials, norm_ev_name)
         writer.set_extra("expected_analysis_labels", trial_labels)
+        writer.set_extra("first_vs_last_trial_rule", "global_trial_labels")
+        writer.set_extra("own_last_minus_first_rule", "first_and_last_valid_within_unit")
+        if not paired_first_last.empty:
+            writer.set_extra("trial_pair_coverage", paired_first_last[
+                ["group", "contrast", "n_eligible", "n_pairs", "n_unpaired_dropped"]
+            ].to_dict(orient="records"))
         writer.set_extra("has_first_vs_last_paired", not paired_first_last.empty)
         writer.set_extra("has_own_last_minus_first", not own_lmf_stats.empty)
         writer.set_extra("zero_sua_recordings", zero_sua_recs)

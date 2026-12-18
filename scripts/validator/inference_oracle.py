@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from itertools import combinations
+from itertools import combinations, permutations
 import math
 from pathlib import Path
 from typing import Any, Sequence
@@ -48,6 +48,10 @@ def _resolve_declared_group_order(
                 return cleaned
             return None
     if not allow_effect_name_inference or df_obs.empty or "effect_size_name" not in df_obs.columns:
+        return None
+    # Infer a custom order only for an explicitly ordered table or a legacy table.
+    # Default directions must be independently reconstructed from cohort metadata.
+    if "group_order_source" in df_obs and set(df_obs["group_order_source"].dropna()) != {"explicit"}:
         return None
     names = {str(x).strip() for x in df_obs["effect_size_name"].dropna().tolist() if str(x).strip()}
     kg = [str(g).strip() for g in known_groups if str(g).strip()]
@@ -837,6 +841,31 @@ def _independent_exact_wilcoxon_p(diffs: np.ndarray, *, tol: float | None = None
     return float(sp_stats.wilcoxon(snapped_nz, alternative="two-sided").pvalue)
 
 
+def _friedman_reference(matrix: np.ndarray) -> tuple[float, float, str]:
+    """Independent lattice convolution, including permutation multiplicities of ties."""
+    n, k = matrix.shape
+    if k == 3 and n <= 20:
+        # At most 6**20 outcomes, exactly representable in signed int64.
+        counts = np.ones((1, 1), dtype=np.int64)
+        for row in matrix:
+            step = np.asarray(2 * sp_stats.rankdata(row) - 2, dtype=int)
+            m = counts.shape[0]
+            convolved = np.zeros((m + 4, m + 4), dtype=np.int64)
+            for x, y, _ in permutations(step):
+                convolved[x:x+m, y:y+m] += counts
+            counts = convolved
+        x, y = np.indices(counts.shape) - 2*n
+        scores = x**2 + y**2 + (x+y)**2
+        ranks = sp_stats.rankdata(matrix, axis=1).sum(axis=0)
+        observed = round(float(np.sum((2*ranks - 4*n)**2)))
+        peak = np.max(scores[counts > 0])
+        return (float(counts[scores >= observed].sum() / 6**n),
+                float(counts[scores == peak].sum() / 6**n), "exact_permutation")
+    observed = sp_stats.friedmanchisquare(*matrix.T)
+    extreme = sp_stats.friedmanchisquare(*np.sort(matrix, axis=1).T)
+    return float(observed.pvalue), float(extreme.pvalue), "chi_square"
+
+
 def _verify_independent_math_invariants(
     df_obs: pd.DataFrame,
     src_tables: Sequence[pd.DataFrame],
@@ -986,10 +1015,18 @@ def _verify_independent_math_invariants(
                                 p_fr = float("nan")
                             else:
                                 try:
-                                    p_fr = float(sp_stats.friedmanchisquare(*[mat_fs[:, j] for j in range(len(grps))]).pvalue)
+                                    p_fr, smallest, method = _friedman_reference(mat_fs)
+                                    if str(getattr(r, "friedman_method", "")) != method:
+                                        errs.append(f"{lab}: expected Friedman method {method}")
+                                    try:
+                                        reported_min = float(getattr(r, "min_achievable_p_value", np.nan))
+                                    except (TypeError, ValueError, OverflowError):
+                                        reported_min = np.nan
+                                    if not np.isclose(reported_min, smallest, rtol=1e-8, atol=1e-15):
+                                        errs.append(f"{lab}: Friedman attainable minimum should be {smallest:.8g}")
                                 except ValueError:
                                     p_fr = float("nan")
-                            if np.isfinite(p_fr) and not np.isclose(rep_p, p_fr, rtol=1e-3, atol=1e-4):
+                            if np.isfinite(p_fr) and not np.isclose(rep_p, p_fr, rtol=1e-7, atol=1e-15):
                                 errs.append(f"{lab}: independent Friedman p={p_fr:.6g} != reported {rep_p:.6g}")
                                 break
                     else:

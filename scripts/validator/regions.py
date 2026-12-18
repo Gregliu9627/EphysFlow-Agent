@@ -120,7 +120,7 @@ def select_single_phase_lfp_channel(
     gmap = geom_xy or {}
     u_pt = _channel_xy(u_ch, gmap) if u_ch else None
 
-    def _pick_nearest(cands: list[str], *, allow_lex_fallback: bool = False) -> str | None:
+    def _pick_nearest(cands: list[str]) -> str | None:
         if len(cands) == 1:
             return cands[0]
         if u_pt is not None:
@@ -132,7 +132,7 @@ def select_single_phase_lfp_channel(
             scored.sort(key=lambda item: (item[0], item[1]))
             if math.isfinite(scored[0][0]):
                 return scored[0][1]
-        return sorted(cands)[0] if allow_lex_fallback else None
+        return None
 
     if u_ch:
         same_ch = [
@@ -146,13 +146,13 @@ def select_single_phase_lfp_channel(
             if exact_wire:
                 if u_ch in exact_wire:
                     return u_ch, "same_channel"
-                return sorted(exact_wire)[0], "same_channel"
-            return _pick_nearest(same_ch, allow_lex_fallback=True), "same_channel"
+                return _pick_nearest(exact_wire), "same_channel"
+            return _pick_nearest(same_ch), "same_channel"
     if u_reg and u_reg != "unmapped":
         same_reg = [c for c in avail if lfp_reg_by_ch.get(c, "unmapped") == u_reg]
         if same_reg:
-            return _pick_nearest(same_reg, allow_lex_fallback=False), "same_region"
-    return _pick_nearest(avail, allow_lex_fallback=False), "recording_fallback"
+            return _pick_nearest(same_reg), "same_region"
+    return _pick_nearest(avail), "recording_fallback"
 
 
 def _build_bundle_region_lookup(

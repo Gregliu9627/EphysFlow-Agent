@@ -159,6 +159,15 @@ def test_cross_prefix_wb_fp_cohort_passes_playbook3_and_validator(
     pe_u = pd.read_parquet(out_dir / "unit_phase_evoked_summary.parquet")
     assert not pe_u.empty
     assert (pe_u["lfp_pairing_scope"].astype(str) == "same_channel").all()
+    assert pe_u["n_paired_lfp_channels"].eq(1).all()
+    assert pe_u["paired_lfp_channel"].str.startswith("FP").all()
+    pe_u.loc[0, "paired_lfp_channel"] = "FP99"
+    pe_u.loc[0, "n_paired_lfp_channels"] = 7
+    pe_u.to_parquet(out_dir / "unit_phase_evoked_summary.parquet", index=False)
+    pe_u.to_csv(out_dir / "unit_phase_evoked_summary.csv", index=False)
+    with patch.object(val_mod, "load_canonical_bundle", return_value=bnd):
+        ok, issues = validate_custom_analysis_dir(out_dir, locked_ephys_derivatives)
+    assert not ok and any(i["code"] == "EVENT_ATTRIBUTION_MISMATCH" for i in issues), issues
 
 
 def test_custom_phase_band_playbook3_and_validator_pass_fast(
@@ -182,3 +191,46 @@ def test_custom_phase_band_playbook3_and_validator_pass_fast(
 
     mf = json.loads((out_dir / "run_manifest.json").read_text(encoding="utf-8"))
     assert mf.get("config", {}).get("phase_band_hz") == [4.0, 8.0]
+
+
+def test_ambiguous_seven_channel_phase_is_excluded_until_geometry_resolves_it():
+    from types import SimpleNamespace
+
+    from playbooks.region_coupling_phase_evoked import ExposureClock, _compute_phase_evoked_from_bundle
+
+    channels = ["FP33", "FP34", "FP35", "FP37", "FP38", "FP39", "FP40"]
+    regions = pd.DataFrame([
+        dict(recording_id="R", stream_id="WBC" if c == "WB36" else "LFP", channel_id=c, region="SC")
+        for c in ["WB36", *channels]
+    ])
+    phases = pd.DataFrame([
+        dict(event_time_s=1., event_id="E", event_name="BRUSH", phase_rad=j / 2., channel_id=c)
+        for j, c in enumerate(channels)
+    ])
+    bundle = SimpleNamespace(
+        recording_ids=["R"], regions=regions, lfp_source_domain=lambda rid: "LFP",
+        event_pre_onset_phases=lambda rid: phases,
+        curated_units=lambda rid: pd.DataFrame([dict(unit_key="U", peak_channel_id="WB36")]),
+        unit_spike_trains=lambda rid: {"U": [1.1]},
+    )
+    exclusions = []
+    with patch.object(ExposureClock, "from_bundle") as clock:
+        clock.return_value.clean_spans.return_value = [(1., 1.2)]
+        assert _compute_phase_evoked_from_bundle(bundle, unpaired=exclusions).empty
+        assert exclusions == [dict(recording_id="R", unit_key="U", event_name="BRUSH",
+                                    reason="no_unique_lfp_channel", scope="same_region")]
+        bundle.geometry = pd.DataFrame([dict(channel_id=c, x_um=i, y_um=0)
+                                        for i, c in enumerate(["WB36", *channels])])
+        row = _compute_phase_evoked_from_bundle(bundle).iloc[0]
+        assert row.paired_lfp_channel == "FP33" and row.n_paired_lfp_channels == 1
+
+
+def test_friedman_audit_checks_tied_permutation_bound_and_method():
+    import numpy as np
+
+    from scripts.validator.inference_oracle import _friedman_reference
+
+    data = np.tile([0, 0, 2], (6, 1))
+    p, p_min, method = _friedman_reference(data)
+    assert p == p_min == 1 / 3**5
+    assert method == "exact_permutation"

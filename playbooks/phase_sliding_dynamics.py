@@ -575,7 +575,16 @@ def run_phase_sliding_dynamics(
         if not did_stats.empty:
             writer.write_table("vehicle_did_statistics", did_stats)
 
-        final_figs = _save_sliding_figure(writer, animal_bins)
+        from ephysflow.downstream import publication
+
+        final_figs = publication.save(
+            writer, "phases", publication.phases,
+            phase_src_df, animal_phases, phases, animal_bins,
+            sources=["unit_phase_summary" if not unit_phase_df.empty else "unit_sliding_window_rates",
+                     "animal_phase_summary", "animal_sliding_timecourse"],
+        )
+        # Keep the original filenames available to existing notebooks.
+        final_figs += _save_sliding_figure(writer, animal_bins)
         writer.set_extra("declared_windows_by_recording", declared_windows_by_rec)
         writer.set_extra("expected_analysis_labels", phases if not animal_phases.empty else [])
         writer.set_extra("zero_sua_recordings", zero_sua_recs)

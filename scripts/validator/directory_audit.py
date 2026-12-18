@@ -28,6 +28,7 @@ from ephysflow.intervals import mask_times_to_intervals, total_interval_duration
 from ephysflow.lfp import pairwise_phase_consistency
 from ephysflow.provenance import full_sha256, read_run_manifest, stale_manifest_inputs
 
+from .quality import check_microwire, check_neuropixels, check_pair_review
 from .constants import (
     _EPHYS_DOMAIN_METRIC_COLS,
     _FORBIDDEN_ENTITY_COLS,
@@ -37,7 +38,6 @@ from .constants import (
     _KNOWN_LFP_BAND_STEMS,
     _KNOWN_PHASE_STEMS,
     _RATE_COLS,
-    _circular_mean_phase_rad_safe,
     _discover_tables,
     _extract_declared_band_filter,
     _extract_declared_channel_filter,
@@ -124,6 +124,13 @@ def validate_custom_analysis_dir(
         bundle = load_canonical_bundle(deriv, verify_hashes=True)
     except Exception as exc:
         return False, [_issue("INVALID_CANONICAL_BUNDLE", lock_file, f"Canonical bundle check failed: {exc}")]
+
+    from ephysflow.downstream.advanced.inputs import review_scope
+
+    try:
+        review_scope(bundle)
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        return False, [_issue("INVALID_REVIEW_SCOPE", lock_file, str(exc))]
 
     # 2. Verify run_manifest.json binds current bundle_lock.json SHA-256
     manifest_path = out / "run_manifest.json"
@@ -391,6 +398,20 @@ def validate_custom_analysis_dir(
     expected_sua_groups: set[str] = {g for _, g in expected_sua_animal_groups}
 
     req_ev_filter = str(manifest_cfg.get("event_name") or extra.get("analyzed_event_name") or "").strip() or None
+    is_publication = (manifest or {}).get("command") == "playbook:publication_figures" or (out/"event_curves.parquet").is_file() and (out/"figure_subjects.parquet").is_file()
+    requested_events = [req_ev_filter] if req_ev_filter else []
+    cross_events = manifest_cfg.get("check_cross_event_names") is True
+    if is_publication:
+        names = manifest_cfg.get("events")
+        if (not isinstance(names, list) or not 1 <= len(names) <= 2
+                or not all(isinstance(v,str) and v.strip() for v in names)
+                or len(set(names)) != len(names) or not set(names) <= set(bundle.events.event_name)):
+            issues.append(_issue("INVALID_EVENT_FILTER", manifest_path, "Expected one or two distinct locked publication events."))
+        else:
+            requested_events = names
+        if not cross_events or manifest_cfg.get("overlap_policy") != "exclude":
+            issues.append(_issue("INVALID_EVENT_FILTER", manifest_path, "Publication presets require cross-event overlap exclusion."))
+        cross_events = True
     raw_pb_cfg = manifest_cfg.get("phase_band_hz")
     custom_phase_band_v: tuple[float, float] | None = None
     if raw_pb_cfg is not None:
@@ -443,6 +464,29 @@ def validate_custom_analysis_dir(
     mask_key_by_rec_unit: dict[tuple[str, str], str] = {}
     for rid in bundle.recording_ids:
         udf = bundle.curated_units(rid)
+        try:
+            check_pair_review(bundle, rid, udf)
+        except (OSError, KeyError, ValueError, TypeError, RuntimeError, AttributeError) as exc:
+            issues.append(_issue("INVALID_PAIR_REVIEW", lock_file, f"{rid} - {exc}"))
+        try:
+            check_microwire(bundle, rid, udf)
+        except (KeyError, ValueError, TypeError, RuntimeError, AttributeError) as exc:
+            issues.append(_issue("INVALID_MICROWIRE_QUALITY", lock_file, f"{rid} - {exc}"))
+        try:
+            check_neuropixels(bundle, rid, udf)
+        except (KeyError, ValueError, TypeError, RuntimeError) as exc:
+            issues.append(_issue("INVALID_NEUROPIXELS_QUALITY", lock_file, f"{rid} - {exc}"))
+        if "quality_grade" in udf:
+            entry = bundle.entry(rid)
+            allowed = {"primary": ["A"], "extended": ["A", "B"]}.get(entry.get("unit_scope"))
+            if allowed is None or not udf["quality_grade"].isin(allowed).all():
+                issues.append(_issue("INVALID_REVIEW_SCOPE", lock_file, f"Out-of-scope unit for {rid}"))
+            else:
+                counts = entry.get("retained_by_grade")
+                if (not isinstance(counts, dict)
+                        or any(g not in {"A", "B", "C"} or type(n) is not int or n < 0 for g, n in counts.items())
+                        or any(counts.get(g, 0) != int(udf["quality_grade"].eq(g).sum()) for g in allowed)):
+                    issues.append(_issue("INCOMPLETE_REVIEW_SCOPE", lock_file, f"Missing or incorrect grade counts for {rid}"))
         if not udf.empty and {"unit_key", "mask_key"} <= set(udf.columns):
             for uk, mk in zip(udf["unit_key"].astype(str), udf["mask_key"].astype(str)):
                 mask_key_by_rec_unit[(rid, uk)] = mk
@@ -484,39 +528,45 @@ def validate_custom_analysis_dir(
     r1_m = manifest_cfg.get("response_stop_s")
     ov_m = str(manifest_cfg.get("overlap_policy", "exclude"))
     protocol_retained_events_by_rec: dict[str, list[tuple[str, int]]] = {}
+    protocol_names = {}
     if not bundle.events.empty:
         for rid_k in bundle.recording_ids:
-            if req_ev_filter and all(v is not None for v in (b0_m, b1_m, r0_m, r1_m)):
-                try:
-                    ret_k, _ = EventEpochEngine(clocks_by_rec[rid_k], overlap_policy=ov_m).audit_event_overlaps(
-                        bundle.events,
-                        event_name=req_ev_filter,
-                        baseline_start_s=float(b0_m),
-                        baseline_stop_s=float(b1_m),
-                        response_start_s=float(r0_m),
-                        response_stop_s=float(r1_m),
-                    )
-                    protocol_retained_events_by_rec[rid_k] = [
-                        (str(er_k.event_id).strip(), int(er_k.trial_index))
-                        for er_k in ret_k.itertuples(index=False)
-                    ]
-                except Exception:
-                    protocol_retained_events_by_rec[rid_k] = []
+            entries = []
+            if requested_events and all(v is not None for v in (b0_m, b1_m, r0_m, r1_m)):
+                for name in requested_events:
+                    try:
+                        ret_k, _ = EventEpochEngine(clocks_by_rec[rid_k], overlap_policy=ov_m).audit_event_overlaps(
+                            bundle.events, event_name=name, baseline_start_s=float(b0_m), baseline_stop_s=float(b1_m),
+                            response_start_s=float(r0_m), response_stop_s=float(r1_m), check_cross_event_names=cross_events)
+                    except (ValueError, KeyError, TypeError, RuntimeError) as exc:
+                        issues.append(_issue("INVALID_EVENT_FILTER", manifest_path, f"{rid_k} / {name}: {exc}"))
+                        continue
+                    for ev in ret_k.itertuples(index=False):
+                        eid = str(ev.event_id).strip()
+                        entries.append((eid, int(ev.trial_index)))
+                        protocol_names[(rid_k, eid)] = name
             else:
-                sub_ev_k = bundle.events.loc[bundle.events["recording_id"].astype(str).str.strip() == rid_k]
-                if req_ev_filter and "event_name" in sub_ev_k.columns:
-                    sub_ev_k = sub_ev_k.loc[sub_ev_k["event_name"].astype(str).str.strip() == req_ev_filter]
-                sub_ev_k = sub_ev_k.sort_values("event_time_s")
-                protocol_retained_events_by_rec[rid_k] = [
-                    (str(er_k.event_id).strip(), ti_k)
-                    for ti_k, er_k in enumerate(sub_ev_k.itertuples(index=False))
-                ]
+                sub = bundle.events.loc[bundle.events.recording_id.astype(str).str.strip() == rid_k]
+                if requested_events:
+                    sub = sub[sub.event_name.astype(str).str.strip().isin(requested_events)]
+                for ti, ev in enumerate(sub.sort_values("event_time_s",kind="stable").itertuples(index=False)):
+                    entries.append((str(ev.event_id).strip(), ti))
+            protocol_retained_events_by_rec[rid_k] = entries
     expected_event_recordings: set[str] = {rid for rid, evs in protocol_retained_events_by_rec.items() if evs}
     expected_sua_event_recordings: set[str] = expected_sua_recordings & expected_event_recordings
     expected_sua_event_animal_groups: set[tuple[str, str]] = {
         rec_to_animal_group[rid] for rid in expected_sua_event_recordings if rid in rec_to_animal_group
     }
     expected_sua_event_groups: set[str] = {g for _, g in expected_sua_event_animal_groups}
+    if is_publication:
+        expected_publication_cells = {(rid, uk, name) for (rid,_),name in protocol_names.items()
+                                      for uk in expected_units_by_rec.get(rid, set())}
+        if {name for _,_,name in expected_publication_cells} != set(requested_events):
+            issues.append(_issue("MISSING_PROTOCOL_EVENTS",out,"An event has no retained trials in the SUA cohort."))
+        for stem in ("event_trials", "event_effects", "event_curves", "animal_effects"):
+            if not (out/(stem+".parquet")).is_file():
+                issues.append(_issue("MISSING_PROTOCOL_EVENTS",out,f"Missing {stem} table."))
+
 
     bundle_phases_set: set[str] = (
         set(bundle.epochs["phase"].astype(str).str.strip())
@@ -1355,8 +1405,9 @@ def validate_custom_analysis_dir(
     # Hoisted single source of truth for per-unit phase-evoked derivation (`locked_pe_rows`)!
     # Uses `known_unipolar_chs` (NEVER `avail_lfp_chs`, so bipolar `L01-L02` splits cleanly!) and
     # `select_single_phase_lfp_channel`, driving BOTH `expected_pe_*` grids AND Section 4 validation.
+    phase_playbook = manifest_cmd == "playbook:region_coupling_phase_evoked"
     has_pe_output_table = (
-        any("phase_evoked" in t_p.stem.lower() for t_p in tables)
+        phase_playbook or any("phase_evoked" in t_p.stem.lower() for t_p in tables)
         or bool(
             {"n_events_with_phase", "evoked_response_probability", "phase_modulation_depth_prob", "phase_ppc", "stimulus_phase_ppc"}
             & all_discovered_cols
@@ -1367,6 +1418,7 @@ def validate_custom_analysis_dir(
         )
     )
     locked_pe_rows: list[dict[str, Any]] = []
+    locked_unpaired = []
     if has_pe_output_table and not has_invalid_evoked_win_cfg:
         eff_ev_win_h = valid_evoked_win_ms if valid_evoked_win_ms is not None else (0.0, 200.0)
         ew_s_h, ew_e_h = eff_ev_win_h[0] / 1000.0, eff_ev_win_h[1] / 1000.0
@@ -1476,46 +1528,23 @@ def validate_custom_analysis_dir(
                     lfp_reg_by_ch_k = {}
                     const_by_lfp_k = {}
                     phase_by_ch_k = {}
-                rec_ev_phase_k = (
-                    sub_ph_k.groupby(["event_id", "event_time_s"], as_index=False)["phase_rad"]
-                    .agg(_circular_mean_phase_rad_safe)
-                    .dropna(subset=["phase_rad"])
-                    .sort_values("event_time_s")
-                )
                 scope_k = f"{band_tag_v}__{ev_nm_k}" if ev_nm_k else band_tag_v
-                reg_ev_phase_cache_k: dict[str, pd.DataFrame] = {}
                 for uk_k, sp_raw_k in pure_sua_trains_by_rec.get(rid_pe, {}).items():
                     uk_ks = str(uk_k)
                     if uk_ks not in expected_units_by_rec.get(rid_pe, set()):
                         continue
                     u_ch_k = pk_ch_pe.get(uk_ks, "")
                     u_reg_k = _resolve_unit_reg_pe_h(rid_pe, u_ch_k)
-                    if has_ch_pe and avail_lfp_chs_k:
-                        chosen_ch_k, pair_scope_k = select_single_phase_lfp_channel(
-                            u_ch_k,
-                            u_reg_k,
-                            avail_lfp_chs_k,
-                            lfp_reg_by_ch=lfp_reg_by_ch_k,
-                            constituents_by_lfp=const_by_lfp_k,
-                            geom_xy=geom_xy_pe_h,
-                        )
-                        if chosen_ch_k:
-                            ev_phase_k = phase_by_ch_k.get(chosen_ch_k, pd.DataFrame())
-                        elif pair_scope_k == "same_region" and u_reg_k and u_reg_k != "unmapped":
-                            if u_reg_k not in reg_ev_phase_cache_k:
-                                reg_chs_k = [c for c in avail_lfp_chs_k if lfp_reg_by_ch_k.get(c, "unmapped") == u_reg_k]
-                                reg_ev_phase_cache_k[u_reg_k] = (
-                                    sub_ph_k.loc[sub_ph_k["_ch_str"].isin(reg_chs_k)]
-                                    .groupby(["event_id", "event_time_s"], as_index=False)["phase_rad"]
-                                    .agg(_circular_mean_phase_rad_safe)
-                                    .dropna(subset=["phase_rad"])
-                                    .sort_values("event_time_s")
-                                )
-                            ev_phase_k = reg_ev_phase_cache_k[u_reg_k]
-                        else:
-                            ev_phase_k = rec_ev_phase_k
-                    else:
-                        ev_phase_k = rec_ev_phase_k
+                    chosen_ch_k, pair_scope_k = select_single_phase_lfp_channel(
+                        u_ch_k, u_reg_k, avail_lfp_chs_k,
+                        lfp_reg_by_ch=lfp_reg_by_ch_k, constituents_by_lfp=const_by_lfp_k,
+                        geom_xy=geom_xy_pe_h,
+                    )
+                    if not chosen_ch_k:
+                        locked_unpaired.append(dict(recording_id=str(rid_pe), unit_key=uk_ks, event_name=str(ev_nm_k),
+                                                    reason="no_unique_lfp_channel", scope=pair_scope_k))
+                        continue
+                    ev_phase_k = phase_by_ch_k[chosen_ch_k]
                     if ev_phase_k.empty:
                         continue
                     ev_ts_k = ev_phase_k["event_time_s"].to_numpy(float)
@@ -1560,6 +1589,9 @@ def validate_custom_analysis_dir(
                             "unit_key": uk_ks,
                             "event_name": str(ev_nm_k),
                             "phase_scope": scope_k,
+                            "lfp_pairing_scope": pair_scope_k,
+                            "paired_lfp_channel": chosen_ch_k,
+                            "n_paired_lfp_channels": 1,
                             "n_events_with_phase": int(len(ev_ts_k)),
                             "n_observable_events": n_obs_k,
                             "evoked_response_probability": float(np.mean(resp_m_k[obs_m_k])) if n_obs_k > 0 else np.nan,
@@ -1584,6 +1616,13 @@ def validate_custom_analysis_dir(
                     if rid_pe in rec_to_animal_group:
                         expected_pe_animal_groups.add(rec_to_animal_group[rid_pe])
 
+    if phase_playbook and not has_invalid_evoked_win_cfg:
+        expected_exclusions = sorted(json.dumps(row, sort_keys=True) for row in locked_unpaired)
+        declared = extra.get("unpaired_phase_units", [])
+        if not isinstance(declared,list) or sorted(json.dumps(row, sort_keys=True) for row in declared) != expected_exclusions:
+            issues.append(_issue("PHASE_EVOKED_GRID_MISMATCH", manifest_path, "Unpaired phase exclusions disagree with the locked channel assignments."))
+        if locked_pe_rows and not (out/"unit_phase_evoked_summary.parquet").is_file():
+            issues.append(_issue("PHASE_EVOKED_GRID_MISMATCH", out, "Missing paired phase summary."))
     recomputed_anim_pe: pd.DataFrame | None = None
     recomputed_anim_pe_by_ev: pd.DataFrame | None = None
     if locked_pe_rows:
@@ -2412,6 +2451,11 @@ def validate_custom_analysis_dir(
                         exp_rec = exp_unit_map.get(k_pe)
                         if exp_rec is None:
                             continue
+                        if (str(getattr(r_pe, "paired_lfp_channel", "")).strip() != exp_rec["paired_lfp_channel"]
+                                or str(getattr(r_pe, "lfp_pairing_scope", "")).strip() != exp_rec["lfp_pairing_scope"]
+                                or str(getattr(r_pe, "n_paired_lfp_channels", "")) not in {"1", "1.0"}):
+                            if len(scope_mismatch) < 5:
+                                scope_mismatch.append(f"{rid_pe}/{uk_pe}: expected exactly one LFP channel {exp_rec['paired_lfp_channel']}")
                         if "phase_scope" in cols:
                             rep_sc = str(getattr(r_pe, "phase_scope", "") or "").strip()
                             if rep_sc != exp_rec["phase_scope"] and len(scope_mismatch) < 5:
@@ -3013,7 +3057,11 @@ def validate_custom_analysis_dir(
                 and {"recording_id", "waveform_cluster"} <= set(unit_pheno_ref_df.columns)
             )
 
-            if is_trial_tbl and expected_animal_group_trial_triples is not None:
+            if is_publication and stem_low == "animal_effects":
+                exp_triples = {(*rec_to_animal_group[rid], name) for rid,_,name in expected_publication_cells}
+                exp_ag_for_tbl = {(a,g) for a,g,_ in exp_triples}
+                exp_labels_for_tbl = {l for _,_,l in exp_triples}
+            elif is_trial_tbl and expected_animal_group_trial_triples is not None:
                 exp_triples = expected_animal_group_trial_triples
                 exp_ag_for_tbl = {(a, g) for a, g, _ in exp_triples}
                 exp_labels_for_tbl = {l for _, _, l in exp_triples}
@@ -3289,7 +3337,7 @@ def validate_custom_analysis_dir(
                 exp_r_bp = exp_bp_map.get(k_bp_v)
                 if exp_r_bp is None:
                     continue
-                for c_bp in ("band_power_fraction", "covered_band_power_fraction", "band_power", "total_power_1_100", "band_lo_hz", "band_hi_hz", "lo_hz", "hi_hz", "nyquist_hz"):
+                for c_bp in ("band_power_fraction", "covered_band_power_fraction", "band_power", "total_power_1_100", "band_lo_hz", "band_hi_hz", "lo_hz", "hi_hz", "nyquist_hz", "spectrum_max_hz"):
                     if c_bp not in cols or not hasattr(exp_r_bp, c_bp):
                         continue
                     rv_bp = float(pd.to_numeric(pd.Series([getattr(r_bp_v, c_bp)]), errors="coerce").iloc[0])
@@ -3502,7 +3550,7 @@ def validate_custom_analysis_dir(
                 exp_r_cb = exp_ch_ep_map.get(k_cb)
                 if exp_r_cb is None:
                     continue
-                for c_cb in ("band_power", "band_power_fraction", "covered_band_power_fraction", "total_power_1_100", "band_lo_hz", "band_hi_hz", "nyquist_hz", "valid_duration_s"):
+                for c_cb in ("band_power", "band_power_fraction", "covered_band_power_fraction", "total_power_1_100", "band_lo_hz", "band_hi_hz", "nyquist_hz", "spectrum_max_hz", "valid_duration_s"):
                     if c_cb not in cols or not hasattr(exp_r_cb, c_cb):
                         continue
                     rv_cb = float(pd.to_numeric(pd.Series([getattr(r_cb, c_cb)]), errors="coerce").iloc[0])
@@ -3553,7 +3601,7 @@ def validate_custom_analysis_dir(
                 exp_r_cb = exp_ch_bp_map.get(k_cb)
                 if exp_r_cb is None:
                     continue
-                for c_cb in ("band_power", "band_power_fraction", "covered_band_power_fraction", "total_power_1_100", "band_lo_hz", "band_hi_hz", "lo_hz", "hi_hz", "nyquist_hz"):
+                for c_cb in ("band_power", "band_power_fraction", "covered_band_power_fraction", "total_power_1_100", "band_lo_hz", "band_hi_hz", "lo_hz", "hi_hz", "nyquist_hz", "spectrum_max_hz"):
                     if c_cb not in cols or not hasattr(exp_r_cb, c_cb):
                         continue
                     rv_cb = float(pd.to_numeric(pd.Series([getattr(r_cb, c_cb)]), errors="coerce").iloc[0])
@@ -3833,8 +3881,19 @@ def validate_custom_analysis_dir(
         if "recording_id" in cols and not inf_present:
             stem_low_rec = tbl.stem.lower()
             has_ephys_cols_rec = bool(_EPHYS_DOMAIN_METRIC_COLS & cols)
+            if is_publication and stem_low_rec in {"event_trials","event_curves","event_effects"}:
+                fields = ["recording_id","unit_key","event_name"]
+                if not set(fields) <= cols or set(df[fields].astype(str).itertuples(index=False,name=None)) != expected_publication_cells:
+                    issues.append(_issue("MISSING_PROTOCOL_EVENTS", tbl, "Recording × unit × event coverage differs from the locked protocol."))
+                if stem_low_rec == "event_trials":
+                    if not {"event_id","event_name","trial_index"} <= cols or any(
+                        protocol_names.get((str(r.recording_id),str(r.event_id))) != str(r.event_name)
+                        for r in df.itertuples(index=False)
+                    ):
+                        issues.append(_issue("EVENT_ATTRIBUTION_MISMATCH",tbl,"Expected locked event IDs, labels and original indices."))
             is_event_rec_tbl = (
-                "event_name" in cols
+                stem_low_rec in {"publication_population_rows","publication_adaptation_rows"}
+                or "event_name" in cols
                 or "psth" in stem_low_rec
                 or (
                     has_ephys_cols_rec
@@ -3927,6 +3986,8 @@ def validate_custom_analysis_dir(
                             .astype(str)
                             .str.strip()
                         )
+                    elif "phase_evoked" in stem_low_rec and has_ephys_cols_rec:
+                        exp_u_set = {str(row["unit_key"]) for row in locked_pe_rows if str(row["recording_id"]) == rid_u}
                     elif is_pheno_react_rec_tbl:
                         exp_u_set = pheno_valid_units_by_rec.get(rid_u, set())
                     else:
@@ -4325,7 +4386,10 @@ def validate_custom_analysis_dir(
                         r0_c = _safe_float(r0_probe["response_start_s"]) - t0_p
                         r1_c = _safe_float(r0_probe["response_stop_s"]) - t0_p
                 ov_pol = str(manifest_cfg.get("overlap_policy", "exclude"))
-                if target_ev_name and all(np.isfinite(v) for v in (b0_c, b1_c, r0_c, r1_c)):
+                if requested_events and all(v is not None for v in (b0_m,b1_m,r0_m,r1_m)):
+                    expected_events_by_rec = {rid:{eid for eid,_ in entries} for rid,entries in protocol_retained_events_by_rec.items()}
+                    expected_trial_idx_by_rec_ev = {(rid,eid):ti for rid,entries in protocol_retained_events_by_rec.items() for eid,ti in entries}
+                elif target_ev_name and all(np.isfinite(v) for v in (b0_c, b1_c, r0_c, r1_c)):
                     expected_events_by_rec = {}
                     for rid_k, clk_k in clocks_by_rec.items():
                         try:
@@ -4335,7 +4399,7 @@ def validate_custom_analysis_dir(
                                 baseline_start_s=float(b0_c),
                                 baseline_stop_s=float(b1_c),
                                 response_start_s=float(r0_c),
-                                response_stop_s=float(r1_c),
+                                response_stop_s=float(r1_c), check_cross_event_names=cross_events,
                             )
                             expected_events_by_rec[rid_k] = set(ret_k["event_id"].astype(str).str.strip())
                             for er_k in ret_k.itertuples(index=False):
@@ -4436,6 +4500,24 @@ def validate_custom_analysis_dir(
             issues.append(_issue("EMPTY_FIGURE_FILE", fp, f"Empty 0-byte figure: {fp.name}"))
     if figs and not any(p.stat().st_size > 0 for p in csv_files):
         issues.append(_issue("MISSING_SOURCE_DATA_CSV", out, "Figures exist but no non-empty .csv source tables found."))
+
+    advanced_markers = {
+        "profile_roster", "unit_profiles", "animal_group_profiles", "pair_synchrony",
+        "prediction_scores", "laminar_csd", "regional_prediction", "population_path",
+    }
+    stems = {t.stem for t in tables}
+    if manifest and (
+        manifest_cmd in {"playbook:advanced_analysis", "analyze:advanced"}
+        or advanced_markers.intersection(stems)
+        or {"analysis_status", "session_coverage"} <= stems
+        or (eff_script_path is not None and eff_script_path.name == "advanced_analysis.py")
+    ):
+        from .advanced import check_advanced
+
+        try:
+            check_advanced(out, bundle, manifest)
+        except (ValueError, TypeError, KeyError, IndexError, OSError, AttributeError, OverflowError) as exc:
+            issues.append(_issue("ADVANCED_CONTRACT", out, str(exc)))
 
     blocking_issues = [i for i in issues if i.get("severity", "error") != "warning"]
     return len(blocking_issues) == 0, issues

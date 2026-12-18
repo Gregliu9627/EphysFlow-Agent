@@ -268,6 +268,7 @@ def _compute_phase_evoked_from_bundle(
     n_phase_bins: int = 4,
     min_valid_fraction: float = 0.5,
     phase_band_hz: tuple[float, float] | None = None,
+    unpaired: list[dict[str, str]] | None = None,
 ) -> pd.DataFrame:
     """Compute forward-only pre-onset phase vs evoked spike probability, latency, modulation depth & PPC per unit."""
     start_ms, stop_ms = _validate_causal_evoked_window_ms(evoked_window_ms)
@@ -303,15 +304,6 @@ def _compute_phase_evoked_from_bundle(
         if src_dom_u == "WBC":
             return _safe_lfp_region(rid_s, cid_s)
         return "unmapped"
-
-    def _circular_mean_phase_rad(series: pd.Series) -> float:
-        arr = pd.to_numeric(series, errors="coerce").dropna().to_numpy(float)
-        if arr.size == 0:
-            return float("nan")
-        z = np.mean(np.exp(1j * arr))
-        if not np.isfinite(z.real) or not np.isfinite(z.imag) or float(np.abs(z)) <= 1.0e-6:
-            return float("nan")
-        return float(np.angle(z))
 
     w_s = start_ms / 1000.0
     w_e = stop_ms / 1000.0
@@ -400,48 +392,23 @@ def _compute_phase_evoked_from_bundle(
                 constituents_by_lfp = {}
                 phase_by_ch = {}
 
-            rec_ev_phase = (
-                sub_ph.groupby(["event_id", "event_time_s"], as_index=False)["phase_rad"]
-                .agg(_circular_mean_phase_rad)
-                .dropna(subset=["phase_rad"])
-                .sort_values("event_time_s")
-            )
             band_tag = _derive_phase_band_tag(sub_ph, phase_band_hz)
             scope_label = f"{band_tag}__{ev_nm}" if ev_nm else band_tag
 
-            reg_ev_phase_cache: dict[str, pd.DataFrame] = {}
             for uk, spikes in trains.items():
                 uk_s = str(uk)
                 u_ch = pk_ch_map.get(uk_s, "")
                 u_reg = _safe_unit_region(str(rid), u_ch)
-                if has_ch_col and avail_lfp_chs:
-                    chosen_lfp_ch, pair_scope = select_single_phase_lfp_channel(
-                        u_ch,
-                        u_reg,
-                        avail_lfp_chs,
-                        lfp_reg_by_ch=lfp_reg_by_ch,
-                        constituents_by_lfp=constituents_by_lfp,
-                        geom_xy=geom_xy,
-                    )
-                    if chosen_lfp_ch:
-                        ev_phase = phase_by_ch.get(chosen_lfp_ch, pd.DataFrame())
-                    elif pair_scope == "same_region" and u_reg and u_reg != "unmapped":
-                        if u_reg not in reg_ev_phase_cache:
-                            reg_chs = [c for c in avail_lfp_chs if lfp_reg_by_ch.get(c, "unmapped") == u_reg]
-                            reg_ev_phase_cache[u_reg] = (
-                                sub_ph.loc[sub_ph["_ch_str"].isin(reg_chs)]
-                                .groupby(["event_id", "event_time_s"], as_index=False)["phase_rad"]
-                                .agg(_circular_mean_phase_rad)
-                                .dropna(subset=["phase_rad"])
-                                .sort_values("event_time_s")
-                            )
-                        ev_phase = reg_ev_phase_cache[u_reg]
-                    else:
-                        ev_phase = rec_ev_phase
-                else:
-                    ev_phase = rec_ev_phase
-                    pair_scope = "recording_fallback"
-
+                chosen_lfp_ch, pair_scope = select_single_phase_lfp_channel(
+                    u_ch, u_reg, avail_lfp_chs, lfp_reg_by_ch=lfp_reg_by_ch,
+                    constituents_by_lfp=constituents_by_lfp, geom_xy=geom_xy,
+                )
+                if not chosen_lfp_ch:
+                    if unpaired is not None:
+                        unpaired.append(dict(recording_id=str(rid), unit_key=uk_s, event_name=str(ev_nm),
+                                             reason="no_unique_lfp_channel", scope=pair_scope))
+                    continue
+                ev_phase = phase_by_ch[chosen_lfp_ch]
                 if ev_phase.empty:
                     continue
 
@@ -489,6 +456,8 @@ def _compute_phase_evoked_from_bundle(
                         "event_name": str(ev_nm),
                         "phase_scope": scope_label,
                         "lfp_pairing_scope": pair_scope,
+                        "paired_lfp_channel": chosen_lfp_ch,
+                        "n_paired_lfp_channels": 1,
                         "n_events_with_phase": int(len(ev_times)),
                         "n_observable_events": n_obs,
                         "evoked_response_probability": float(np.mean(responded[obs_mask])) if n_obs > 0 else np.nan,
@@ -680,13 +649,16 @@ def run_region_lfp_coupling(
             has_coupling = True
 
         # Causal pre-onset slow-wave phase vs evoked spiking (filtered or stratified by event_name!)
+        unpaired: list[dict[str, str]] = []
         phase_evoked_units = _compute_phase_evoked_from_bundle(
             bundle,
             event_name=norm_ev_name,
             evoked_window_ms=valid_ev_win,
             min_valid_fraction=valid_mvf,
             phase_band_hz=phase_band_hz,
+            unpaired=unpaired,
         )
+        writer.set_extra("unpaired_phase_units", unpaired)
         has_phase_evoked = False
         if not phase_evoked_units.empty:
             animal_pe = inf.aggregate_to_inference_units(phase_evoked_units, label_column="phase_scope")
@@ -733,7 +705,17 @@ def run_region_lfp_coupling(
             writer.write_table("spike_field_ppc_statistics", ppc_stats)
             has_spike_field_ppc = True
 
-        final_figs = _save_lfp_figure(writer, animal_bp)
+        from ephysflow.downstream import publication
+
+        final_figs = publication.save(
+            writer, "spectral", publication.spectral,
+            animal_bp, animal_ppc if has_spike_field_ppc else None,
+            ppc_all if has_spike_field_ppc else None,
+            sources=["animal_lfp_region_bands"]
+            + (["animal_spike_field_ppc", "unit_spike_field_ppc"] if has_spike_field_ppc else []),
+        )
+        # Keep the original filenames available to existing notebooks.
+        final_figs += _save_lfp_figure(writer, animal_bp)
         writer.set_extra("has_aperiodic", bool(ap_parts))
         writer.set_extra("has_coupling", has_coupling)
         writer.set_extra("has_phase_evoked", has_phase_evoked)
@@ -743,6 +725,7 @@ def run_region_lfp_coupling(
         "output_dir": str(final_out),
         "has_coupling": has_coupling,
         "has_phase_evoked": has_phase_evoked,
+        "n_unpaired_phase_units": len(unpaired),
         "has_spike_field_ppc": has_spike_field_ppc,
         "figures": final_figs,
     }

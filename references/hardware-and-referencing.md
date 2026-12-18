@@ -15,6 +15,8 @@ Never infer electrode topology from channel counts or names. Always ask the user
 | `silicon_probe` | `grouped` | `none`, `sorting_group`/`region` CAR/CMR, or `local_geometry` `(inner, outer]` annulus | Mandatory real `Geometry` sheet |
 | `other` | `per_channel`, `tetrode`, `grouped` | Explicit topology + scope | Follows chosen mode/scope |
 
+For tetrodes, preserve the actual wire order in each `tetrode_groups` entry. The contact coverage panel uses this order because identical local coordinates can occur on separate tetrodes. For wideband-derived LFP, spike–field PPC prefers another contact on the same tetrode within the selected pairing tier. When that tier has no local contact, stream order resolves the choice. Check the paired channel in the exported PPC table. Independent LFP streams keep their own channel mapping.
+
 ## 3. Six-Sheet `experiment_sheet.xlsx` Schema & `config.yaml` Hierarchy
 - `ephys init` scaffolds `experiment_sheet.xlsx` (formatting ID and time columns as Text `@`, accepting optional `--events-csv`/`--epochs-csv`/`--regions-csv`/`--geometry-csv`, and auto-extracting SpikeGLX `.meta` `~snsGeomMap` into `Geometry` when present):
 1. **`Recordings`**: `recording_id`, `file_path`, `file_format`, `sampling_rate_hz`, `duration_s`, `n_channels`, `group`, `animal_id`, `wb_input_reference`, `lfp_input_reference`, `wbc_stream_id`, `lfp_stream_id`, optional `lfp_file_path`/`lfp_sampling_rate_hz`/`gain_to_uV`/`dtype`.

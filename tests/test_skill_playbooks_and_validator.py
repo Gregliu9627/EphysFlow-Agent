@@ -1609,15 +1609,10 @@ def test_r7_p1_cross_process_different_tmpdir_commits_serialize_cleanly(
     )
 
 
-def test_r7_p2_animal_with_only_session_marker_not_falsely_flagged_missing_in_stim_adaptation(
-    tmp_path: Path,
-) -> None:
-    """In a 6-animal cohort where Animal 1 only registers `session_marker` while Animals 2..6 each register
-    two `stim` trials (20 unit-trial rows across 5 animals x 2 units x 2 trials), validator MUST pass without
-    demanding `stim` trials or adaptation slopes for Animal 1."""
-    import json
-    from ephysflow.provenance import full_sha256
-
+@pytest.fixture(scope="module")
+def partial_stim_derivatives(tmp_path_factory):
+    """One animal lacks both targets. Four have an overlapping first event pair."""
+    tmp_path = tmp_path_factory.mktemp("partial_stim")
     raw_dir = tmp_path / "raw"
     raw_dir.mkdir()
     proj_dir = tmp_path / "study_partial_stim"
@@ -1665,6 +1660,10 @@ def test_r7_p2_animal_with_only_session_marker_not_falsely_flagged_missing_in_st
         else:
             ev_rows.append({"recording_id": rid, "event_id": f"{rid}_s1", "event_name": "stim", "event_time_s": "8.0"})
             ev_rows.append({"recording_id": rid, "event_id": f"{rid}_s2", "event_name": "stim", "event_time_s": "18.0"})
+            if idx_r > 1:
+                # First A/B pair overlaps, leaving ordinal 1 (zero based) in both conditions.
+                for number, onset in enumerate([8.1, 14.0]):
+                    ev_rows.append(dict(recording_id=rid, event_id=f"{rid}_p{number}", event_name="probe", event_time_s=str(onset)))
     sheets["Events"] = pd.DataFrame(ev_rows)
     write_excel_workbook(sheet_path, sheets)
 
@@ -1679,6 +1678,19 @@ def test_r7_p2_animal_with_only_session_marker_not_falsely_flagged_missing_in_st
         tpl.to_csv(lay.review / "curation_overrides.csv", index=False)
     assert runner.invoke(app, ["resume", str(proj_dir)]).exit_code == 0
 
+    return deriv
+
+
+def test_r7_p2_animal_with_only_session_marker_not_falsely_flagged_missing_in_stim_adaptation(
+    tmp_path: Path, partial_stim_derivatives: Path,
+) -> None:
+    """In a 6-animal cohort where Animal 1 only registers `session_marker` while Animals 2..6 each register
+    two `stim` trials (20 unit-trial rows across 5 animals x 2 units x 2 trials), validator MUST pass without
+    demanding `stim` trials or adaptation slopes for Animal 1."""
+    import json
+    from ephysflow.provenance import full_sha256
+
+    deriv = partial_stim_derivatives
     out_dir = tmp_path / "pb1_partial_stim"
     run_repeated_stim_adaptation(
         deriv,
@@ -3691,3 +3703,420 @@ def test_r22_5_6_validator_rejects_foreign_coupling_on_empty_bundle_and_accepts_
     )
     ok_p, issues_p = validate_custom_analysis_dir(out_partial, locked_ephys_derivatives)
     assert ok_p, f"Valid 5-of-6 filtered partial-cohort coupling output was rejected: {issues_p}"
+
+
+def test_publication_preset_uses_locked_roster_and_passes_exit_validator(
+    locked_ephys_derivatives: Path, tmp_path: Path
+) -> None:
+    import json
+    from playbooks import publication_figures
+
+    dest = tmp_path / "paper"
+    publication_figures.run(locked_ephys_derivatives, dest, event_name="stim")
+    manifest = json.loads((dest / "run_manifest.json").read_text())
+    for stem in ("publication_population", "publication_examples"):
+        info = json.loads((dest / f"{stem}.json").read_text())
+        assert all((dest / source).is_file() for source in info["source_tables"])
+        for ext in ("png", "pdf", "svg"):
+            assert f"figures/{stem}.{ext}" in manifest["extra"]["output_fingerprints"]
+    roster = pd.read_parquet(dest / "example_selection.parquet")
+    assert roster.example_id.notna().sum() == 2
+    assert roster.loc[roster.example_id.notna(), "animal_id"].nunique() == 2
+    ok, issues = validate_custom_analysis_dir(dest, locked_ephys_derivatives)
+    assert ok, issues
+    with pytest.raises(ValueError, match="locked"):
+        publication_figures.run(locked_ephys_derivatives, dest, event_name="stim", example_unit=["bad"])
+    assert manifest == json.loads((dest / "run_manifest.json").read_text())
+    publication_figures.run(locked_ephys_derivatives, dest, event_name="stim", preset="population")
+    assert not (dest / "publication_examples.json").exists()
+    assert not (dest / "figures/publication_examples.pdf").exists()
+
+
+def test_publication_gallery_rejects_changed_files_and_mixed_locks(tmp_path: Path, monkeypatch) -> None:
+    from ephysflow.provenance import full_sha256, write_run_manifest
+    from scripts.publication_gallery import _plates
+
+    lock = tmp_path / "study" / "lock.json"
+    lock.parent.mkdir()
+    lock.write_text("{}")
+    other = tmp_path / "second.json"
+    other.write_text('{"scope":"other"}')
+    folder = tmp_path / "figures-run"
+    (folder / "figures").mkdir(parents=True)
+    for extension in ("png", "svg", "pdf"):
+        (folder / "figures" / f"publication_population.{extension}").write_bytes(b"test")
+    (folder / "data.csv").write_text("unit\nx\n")
+    (folder / "publication_population.json").write_text(
+        '{"preset":"population","caption":"Example","source_tables":["data.csv"]}'
+    )
+    hashes = {p.relative_to(folder).as_posix(): full_sha256(p) for p in folder.rglob("*") if p.is_file()}
+    write_run_manifest(folder / "run_manifest.json", "test", [lock], {}, extra={"output_fingerprints": hashes})
+    assert len(list(_plates(folder, lock))) == 1
+    monkeypatch.chdir(tmp_path)
+    assert len(list(_plates(Path(folder.name),lock.relative_to(tmp_path))))==1
+    with pytest.raises(ValueError, match="mix locks"):
+        list(_plates(folder, other))
+    (folder / "data.csv").write_text("unit\ny\n")
+    with pytest.raises(ValueError, match="Unverified"):
+        list(_plates(folder, lock))
+
+
+def test_advanced_contract_preserves_roster_and_masks(locked_ephys_derivatives, tmp_path):
+    from ephysflow.downstream.advanced import run_advanced
+
+    script = Path(__file__).resolve().parents[1] / "playbooks/advanced_analysis.py"
+    out = tmp_path / "advanced"
+    result = run_advanced(locked_ephys_derivatives, out, event_name="stim", script_path=script)
+    ok, issues = validate_custom_analysis_dir(out, locked_ephys_derivatives, script_path=script, require_script=True)
+    assert ok, issues
+    assert result["n_units"] and (out / "joint_profiles.csv").exists()
+    trials = pd.read_parquet(out / "trial_coverage.parquet")
+    trials.loc[0, "observed_units"] += 1
+    trials.to_parquet(out / "trial_coverage.parquet", index=False)
+    trials.to_csv(out / "trial_coverage.csv", index=False)
+    ok, issues = validate_custom_analysis_dir(out, locked_ephys_derivatives)
+    assert not ok and any(v["code"] == "ADVANCED_CONTRACT" for v in issues), issues
+
+
+def test_advanced_validator_recomputes_prediction_score():
+    from scripts.validator.advanced import _prediction
+
+    y = np.array(["a", "b"] * 15)
+    ids = np.arange(30)
+    trials = pd.DataFrame(dict(stimulus_id=ids, onset_s=ids, condition=y, all_units_observed=True))
+    data = {
+        "prediction_trials": pd.DataFrame(dict(stimulus_id=ids, fold=ids // 10, observed=y, prediction=y)),
+        "prediction_scores": pd.DataFrame([dict(n_units=3, n_trials=30, metric="balanced_accuracy", heldout=1.0)]),
+        "prediction_confusion": pd.DataFrame(dict(observed=list("aabb"), prediction=list("abab"), n=[15, 0, 0, 15])),
+    }
+
+    def get(name, _):
+        return data[name]
+
+    _prediction(get, 1, trials, None, False, 3)
+    data["prediction_scores"].loc[0, "heldout"] = 0.5
+    with pytest.raises(ValueError, match="score mismatch"):
+        _prediction(get, 1, trials, None, False, 3)
+
+
+def test_mixed_phase_pairing_and_audited_exclusions(
+    locked_ephys_derivatives, tmp_path, monkeypatch
+):
+    import json
+    from ephysflow.core.bundle import CanonicalEphysBundle
+
+    original = CanonicalEphysBundle.event_pre_onset_phases
+
+    def ambiguous_second_wire(self, rid):
+        frame = original(self, rid).copy()
+        ids = sorted(frame.channel_id.unique())
+        assert len(ids) == 2
+        frame.loc[frame.channel_id == ids[1], "channel_id"] = "FP99"
+        return frame
+
+    monkeypatch.setattr(
+        CanonicalEphysBundle, "event_pre_onset_phases", ambiguous_second_wire
+    )
+    dest = tmp_path / "phase_mixed"
+    run_region_lfp_coupling(locked_ephys_derivatives, dest)
+    m = dest / "run_manifest.json"
+    mf = json.loads(m.read_text())
+    assert len(mf["extra"]["unpaired_phase_units"]) == 6
+    assert len(pd.read_parquet(dest / "unit_phase_evoked_summary.parquet")) == 6
+    ok, issues = validate_custom_analysis_dir(dest, locked_ephys_derivatives)
+    assert ok, issues
+    mf["extra"]["unpaired_phase_units"].pop()
+    m.write_text(json.dumps(mf))
+    ok, issues = validate_custom_analysis_dir(dest, locked_ephys_derivatives)
+    assert not ok and any(v["code"] == "PHASE_EVOKED_GRID_MISMATCH" for v in issues)
+
+
+def test_advanced_rejects_rewritten_command_tier_and_missing_family(
+    locked_ephys_derivatives, tmp_path
+):
+    import json
+    from ephysflow.downstream.advanced import run_advanced
+    from ephysflow.provenance import canonical_json_sha256, full_sha256
+
+    dest = tmp_path / "advanced"
+    run_advanced(locked_ephys_derivatives, dest, event_name="stim")
+    path = dest / "run_manifest.json"
+    original = path.read_text()
+    for corruption in ["command", "tier", "family"]:
+        mf = json.loads(original)
+        if corruption == "command":
+            mf["command"] = "custom:other"
+        elif corruption == "tier":
+            mf["config"]["tier"] = "p2"
+            mf["config_sha256"] = canonical_json_sha256(mf["config"])
+        else:
+            sub = pd.read_parquet(dest / "animal_group_profiles.parquet").query(
+                "family!='response'"
+            )
+            sub.to_parquet(dest / "animal_group_profiles.parquet", index=False)
+            sub.to_csv(dest / "animal_group_profiles.csv", index=False)
+            for name in ["animal_group_profiles.parquet", "animal_group_profiles.csv"]:
+                mf["extra"]["output_fingerprints"][name] = full_sha256(dest / name)
+        path.write_text(json.dumps(mf))
+        ok, issues = validate_custom_analysis_dir(dest, locked_ephys_derivatives)
+        assert not ok and any(v["code"] == "ADVANCED_CONTRACT" for v in issues), issues
+
+
+def test_advanced_rejects_missing_dpca_and_invalid_csd(monkeypatch):
+    from types import SimpleNamespace
+    from scripts.validator.advanced import _demixed, _spatial
+    from ephysflow.downstream.advanced import spatial
+
+    s = SimpleNamespace(
+        rid="r",
+        events=pd.DataFrame({"event_name": list("aaabbb")}),
+        rates=np.random.default_rng(8).normal(size=(6, 3, 6)),
+        common=np.ones(6, dtype=bool),
+        edges=np.arange(4),
+    )
+    with pytest.raises(ValueError, match="Missing or unexpected demixed"):
+        _demixed(s, pd.DataFrame(), [])
+    row = dict(
+        condition="A",
+        region="R",
+        shank="",
+        column_um=0,
+        coordinate_um=40,
+        axis="y_um",
+        spacing_um=40,
+        contact="c2",
+        lower="c1",
+        upper="c3",
+        center_s=0.1,
+        n_trials=2,
+        relative_csd_uv_mm2=1000,
+        baseline_uv_mm2=400,
+        change_uv_mm2=600,
+    )
+
+    def reference(bundle, session, output, *args):
+        output["laminar_csd"].append(row)
+
+    monkeypatch.setattr(spatial, "spatial", reference)
+    cfg = dict(csd_axis="y_um", baseline_start_s=-0.2, baseline_stop_s=0)
+    for ref, changes, message in [
+        ("common_average", {}, "requires native"),
+        ("none", dict(upper="c4"), "geometry"),
+        ("hardware_native", dict(change_uv_mm2=50), "values disagree"),
+    ]:
+        bundle = SimpleNamespace(
+            lfp_traces=lambda rid, mode=ref: dict(rereference_mode=mode),
+            recordings=pd.DataFrame(
+                dict(recording_id=["r"], lfp_input_reference=["hardware_native"])
+            ),
+            lfp_source_domain=lambda rid: "LFP",
+        )
+        data = pd.DataFrame([{**row, **changes}])
+        with pytest.raises(ValueError, match=message):
+            _spatial(bundle, s, cfg, 1, {"csd"}, lambda *args, frame=data: frame)
+
+
+def test_prediction_controls_recompute_every_shift_and_percentile():
+    from types import SimpleNamespace
+    from scripts.validator.advanced import _controls
+    from ephysflow.downstream.advanced.models import folds, shift_scores
+
+    rng = np.random.default_rng(42)
+    full = rng.poisson(2, size=(30, 4))
+    y = np.array(["A", "B"] * 15)
+    s = SimpleNamespace(
+        events=pd.DataFrame(dict(event_name=y)),
+        common=np.ones(30, bool),
+        counts=full[:, None, :],
+        edges=np.array([0, 1]),
+    )
+    shifts = pd.DataFrame(
+        shift_scores(full, y, folds(y), False, 42), columns=["lag_trials", "score"]
+    )
+    row = pd.Series(
+        dict(
+            n_shifts=len(shifts),
+            heldout=0.6,
+            shift_mean=shifts.score.mean(),
+            shift_q95=shifts.score.quantile(0.95, interpolation="higher"),
+            shift_p=(1 + (shifts.score >= 0.6).sum()) / (1 + len(shifts)),
+        )
+    )
+    _controls(s, None, False, 42, row, shifts)
+    with pytest.raises(ValueError, match="Invalid shift"):
+        _controls(s, None, False, 42, row, shifts.assign(lag_trials=1))
+    row.shift_q95 += 0.1
+    with pytest.raises(ValueError, match="statistics mismatch"):
+        _controls(s, None, False, 42, row, shifts)
+
+
+def test_gallery_links_across_symlink_and_empty_lock(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from scripts import publication_gallery as gallery
+
+    real = tmp_path / "level" / "report"
+    real.mkdir(parents=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(real, target_is_directory=True)
+    folder = real / "data"
+    folder.mkdir()
+    photo = folder / "p.png"
+    photo.write_bytes(b"image")
+    d = SimpleNamespace(
+        recording_ids=["r"],
+        entry=lambda rid: {"unit_scope": "primary"},
+        lock_path=real / "lock",
+        lock_sha256="1234",
+    )
+    monkeypatch.setattr(gallery, "load_canonical_bundle", lambda *a, **k: d)
+    monkeypatch.setattr(
+        gallery, "_plates", lambda f, l: [("p", "c", [photo], [f / "p.csv"], "command")]
+    )
+    gallery.render(real, alias / "index.html", [alias / "data"])
+    assert 'href="data/p.csv"' in (real / "index.html").read_text()
+    d.recording_ids = []
+    with pytest.raises(ValueError, match="No recordings"):
+        gallery.render(real, alias / "empty.html", [folder])
+
+
+def test_publication_dual_event_overlap_and_trial_order(
+    partial_stim_derivatives, tmp_path
+):
+    import json
+    from ephysflow.provenance import canonical_json_sha256, full_sha256
+
+    deriv = partial_stim_derivatives
+    from playbooks import publication_figures
+
+    dest = tmp_path / "both_events"
+    publication_figures.run(deriv, dest, event_name="stim", compare_event="probe")
+    valid, problems = validate_custom_analysis_dir(dest, deriv)
+    assert valid, problems
+    frame = pd.read_parquet(dest / "event_trials.parquet")
+    assert set(frame.loc[frame.event_name == "probe", "trial_index"]) == {1}
+    assert frame.recording_id.nunique() == 5
+    manifest = dest / "run_manifest.json"
+    original = manifest.read_text()
+    mf = json.loads(original)
+    mf["config"]["check_cross_event_names"] = False
+    mf["config_sha256"] = canonical_json_sha256(mf["config"])
+    manifest.write_text(json.dumps(mf))
+    valid, errors = validate_custom_analysis_dir(dest, deriv)
+    assert not valid and any(p["code"] == "INVALID_EVENT_FILTER" for p in errors)
+    manifest.write_text(original)
+    assert frame.groupby("event_name").size().to_dict() == {"stim": 12, "probe": 8}
+    for changed in (frame.loc[frame.event_name == "stim"], frame.assign(trial_index=0)):
+        mf = json.loads((dest / "run_manifest.json").read_text())
+        changed.to_parquet(dest / "event_trials.parquet", index=False)
+        changed.to_csv(dest / "event_trials.csv", index=False)
+        for name in ["event_trials.csv", "event_trials.parquet"]:
+            mf["extra"]["output_fingerprints"][name] = full_sha256(dest / name)
+        (dest / "run_manifest.json").write_text(json.dumps(mf))
+        ok, errors = validate_custom_analysis_dir(dest, deriv)
+        assert not ok and any(
+            p["code"] in {"MISSING_PROTOCOL_EVENTS", "EVENT_ATTRIBUTION_MISMATCH"}
+            for p in errors
+        ), errors
+
+
+def test_noevent_advanced_audit_rejects_invalid_window_and_axis(
+    locked_ephys_derivatives, tmp_path
+):
+    import json
+    from ephysflow.downstream.advanced import run_advanced
+    from ephysflow.provenance import canonical_json_sha256
+
+    dest = tmp_path / "noevent"
+    run_advanced(locked_ephys_derivatives, dest, tier="p2")
+    path = dest / "run_manifest.json"
+    original = path.read_text()
+    ok, issues = validate_custom_analysis_dir(dest, locked_ephys_derivatives)
+    assert ok, issues
+    for field, value in [
+        ("baseline_stop_s", 0.1),
+        ("baseline_start_s", 0),
+        ("csd_axis", "z_um"),
+        ("post_s", 0.155),
+        ("bin_s", 0),
+        ("bin_s", 0.1),
+        ("post_s", 5),
+    ]:
+        mf = json.loads(original)
+        mf["config"][field] = value
+        mf["config_sha256"] = canonical_json_sha256(mf["config"])
+        path.write_text(json.dumps(mf))
+        ok, issues = validate_custom_analysis_dir(dest, locked_ephys_derivatives)
+        assert not ok and any(item["code"] == "ADVANCED_CONTRACT" for item in issues), (
+            issues
+        )
+
+
+def test_directory_audit_invalid_counts_and_mixed_scopes(
+    locked_ephys_derivatives, tmp_path, monkeypatch
+):
+    from scripts.validator import directory_audit
+    from ephysflow.downstream import load_canonical_bundle
+    from playbooks import publication_figures
+
+    dest = tmp_path / "ordinary"
+    publication_figures.run(
+        locked_ephys_derivatives, dest, event_name="stim", preset="population"
+    )
+    bundle = load_canonical_bundle(locked_ephys_derivatives, verify_hashes=True)
+    monkeypatch.setattr(
+        directory_audit, "load_canonical_bundle", lambda *a, **kw: bundle
+    )
+    for rid in bundle.recording_ids:
+        bundle.entry(rid).update(unit_scope="primary", retained_by_grade={"A": 2})
+    curated = bundle.curated_units
+    monkeypatch.setattr(
+        bundle, "curated_units", lambda rid: curated(rid).assign(quality_grade="A")
+    )
+    row = bundle.entry(bundle.recording_ids[0])
+    for bad in [None, [], {"A": "2"}, {"A": -1}, {"A": 1, "B": 1}]:
+        row["retained_by_grade"] = bad
+        ok, issues = validate_custom_analysis_dir(dest, locked_ephys_derivatives)
+        assert not ok and any(v["code"] == "INCOMPLETE_REVIEW_SCOPE" for v in issues), (
+            issues
+        )
+    row.update(unit_scope="extended", retained_by_grade={"A": 2})
+    ok, issues = validate_custom_analysis_dir(dest, locked_ephys_derivatives)
+    assert not ok and any(v["code"] == "INVALID_REVIEW_SCOPE" for v in issues), issues
+
+
+def test_gallery_malformed_metadata(tmp_path):
+    import json
+    from ephysflow.provenance import full_sha256, write_run_manifest
+    from scripts.publication_gallery import _plates
+
+    lock = tmp_path / "lock.json"
+    lock.write_text("{}")
+    dest = tmp_path / "plots"
+    (dest / "figures").mkdir(parents=True)
+    for ext in ("pdf", "png", "svg"):
+        (dest / f"figures/publication_examples.{ext}").write_bytes(b"a")
+    for info in [
+        None,
+        [],
+        {"source_tables": "data.csv"},
+        dict(preset="examples", source_tables=[{}], caption="ok"),
+    ]:
+        (dest / "publication_examples.json").write_text(json.dumps(info))
+        hashes = {
+            p.relative_to(dest).as_posix(): full_sha256(p)
+            for p in dest.rglob("*")
+            if p.is_file() and p.name != "run_manifest.json"
+        }
+        write_run_manifest(
+            dest / "run_manifest.json",
+            "test",
+            [lock],
+            {},
+            extra={"output_fingerprints": hashes},
+        )
+        with pytest.raises(ValueError, match="metadata"):
+            list(_plates(dest, lock))
+    manifest = dest / "run_manifest.json"
+    manifest.write_text(json.dumps(dict(json.loads(manifest.read_text()), extra=[])))
+    with pytest.raises(ValueError, match="manifest"):
+        list(_plates(dest, lock))

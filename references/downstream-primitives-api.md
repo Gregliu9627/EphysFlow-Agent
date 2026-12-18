@@ -53,6 +53,7 @@ from ephysflow.downstream import (
   - `bundle.unit_spike_trains(recording_id: str) -> dict[str, np.ndarray]` (preserves 0-spike curated units!)
   - `bundle.waveform_templates(recording_id: str) -> pd.DataFrame`
   - `bundle.drift_summary(recording_id: str) -> dict[str, Any] | None`
+  - `bundle.lfp_notch_sensitivity(recording_id: str) -> pd.DataFrame | None` returns the optional locked comparison of spectral estimates across notch settings.
   - `bundle.lfp_band_power(recording_id: str) -> pd.DataFrame | None`
   - `bundle.lfp_aperiodic(recording_id: str) -> pd.DataFrame | None`
   - `bundle.lfp_coupling(recording_id: str) -> pd.DataFrame | None`
@@ -69,7 +70,15 @@ from ephysflow.downstream import (
 
 ---
 
+### Publication and advanced analysis
+
+Use `from ephysflow.downstream import publication` for the 183 mm publication API. Call `publication.save(writer, stem, draw, *args, sources=[...])` with the source table stems. Draw functions include `population`, `examples`, `phases` and `phenotype`. Example and population plates accept one or two distinct events. More comparisons need separate plates. See the [preset guide](publication-presets.md).
+
+Use `from ephysflow.downstream.advanced import run_advanced`. The function accepts derivatives and an optional output directory followed by keyword arguments for tier, events, windows, thresholds, target labels, probe axis and seed. Use `script_path=Path(__file__)` when invoking from a custom playbook. The [advanced guide](advanced-analysis.md) documents input and output contracts. Run in a separate directory per review scope.
+
 ## 2. `CustomAnalysisWriter`
+
+An external label file may be pinned with `auxiliary_inputs={str(path.resolve()): input_fingerprint(path)}` using `ephysflow.provenance.input_fingerprint`. Use paths outside the output directory. These additional fingerprints cannot replace locked inputs.
 
 ```python
 CustomAnalysisWriter(
@@ -81,6 +90,7 @@ CustomAnalysisWriter(
     extra: Mapping[str, Any] | None = None,
     script_path: str | Path | None = None,
     legacy_owned_files: Sequence[str] = (),
+    auxiliary_inputs: Mapping[str, Mapping[str, Any]] | None = None,
 )
 ```
 Transactional context manager that stages files in a temp directory, pairs every table as `.parquet` + `.csv`, saves figures under `figures/`, computes POSIX `produced_files` + `output_fingerprints` SHA-256 maps, pins `bundle.pinned_input_fingerprints`, writes `run_manifest.json`, and atomically commits (or rolls back on exception):
@@ -192,6 +202,7 @@ PhenotypeTaxonomyEngine(
     random_seed: int = 1729,
 )
 ```
+- `tax.fit_feature_strata(units_df, features, *, family, recordings_df)` returns the assignment table, diagnostics and selection information for `activity` or `response`. Pass finite numeric features excluding subject, treatment and unit identifiers. The advanced presets run separate fits on both halves and evaluate replication.
 - `tax.fit_waveform_strata(units_df: pd.DataFrame, *, recordings_df: pd.DataFrame | None = None) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]`
   - Group-blind, row-order-invariant `W1, W2, ...` or `single_waveform_continuum`. Accepts canonical feature column aliases (`negative_half_width_ms_upsampled`/`half_width_ms_upsampled`, `peak_to_trough_ratio_upsampled`/`peak_to_trough_ratio`), uses per-fold `StandardScaler`, requires post-posterior `min_confident_cluster_size >= min_cluster_size`, never prefers strictly worse-BIC higher $K$, enforces multi-animal occupancy for `>= 2` animals, and worst-case `min(loao_aris)` for `>= 3` animals.
 - `PhenotypeTaxonomyEngine.annotate_exploratory_rs_fs(units_df: pd.DataFrame, *, narrow_max_ms: float = 0.4, broad_min_ms: float = 0.45) -> pd.DataFrame`
@@ -211,3 +222,5 @@ PhenotypeTaxonomyEngine(
 - `sort_trial_labels(labels: Iterable[Any]) -> list[str]`
 - `has_sufficient_valid_duration(valid_duration_s: float, nominal_duration_s: float, min_valid_fraction: float = 0.5) -> bool`
 - `validate_min_valid_fraction(min_valid_fraction: Any) -> float`
+
+Use `ephysflow.downstream.quality.reviewed_overlaps(bundle, recording_id)` for a read-only coincidence screen within the retained roster on simultaneous clean WBC spans. Its table contains flagged pairs only. A zero count cannot rule out excluded partners, low-count pairs or other sorting errors. Only upstream processing has access to every sorted cluster.

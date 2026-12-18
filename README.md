@@ -1,12 +1,22 @@
 # EphysFlow-Agent
 
-**Version 2.0.3** · MIT License · Companion AI Research Skill for [`EphysFlow`](https://github.com/Gregliu9627/EphysFlow)
+**Version 2.0.4** · MIT License · Companion AI Research Skill for [`EphysFlow`](https://github.com/Gregliu9627/EphysFlow)
 
 **EphysFlow-Agent** is a general-purpose **AI Research Agent Skill** for reproducible in-vivo extracellular electrophysiology across all major acquisition formats (Plexon `.plx`/`.pl2`, SpikeGLX `*.ap.bin`/`*.lf.bin`, Open Ephys, NWB `.nwb`, Intan `.rhd`/`.rhs`, Blackrock `.ns1`–`.ns6`, Neuralynx `.ncs`, SpikeGadgets `.rec`, EDF/BDF, and raw `.npy`/`.bin`/`.dat`) and probe geometries (single electrodes, microwire arrays, tetrodes, and high-density 64–384 channel silicon probes).
 
-Point your AI coding assistant (**Claude Code**, **Codex CLI**, **Cursor**, or **Antigravity**) at a raw recordings directory and describe your experimental design. Powered by the locked scientific core [`EphysFlow`](https://github.com/Gregliu9627/EphysFlow) (`ephysflow>=2.0.2`), the agent guides explicit hardware topology confirmation, streaming QC and mains/drift diagnostics, continuous-timeline tapered spike sorting, **mandatory human SUA waveform curation** (`cohort_unit_review.html`), SHA-256 bundle freezing (`bundle_lock.json`), and bespoke downstream modeling audited by an independent statistical exit validator.
+Point your AI coding assistant (**Claude Code**, **Codex CLI**, **Cursor**, or **Antigravity**) at a raw recordings directory and describe your experimental design. Powered by the locked scientific core [`EphysFlow`](https://github.com/Gregliu9627/EphysFlow) (`ephysflow>=2.0.4`), the agent guides explicit hardware topology confirmation, streaming QC and mains/drift diagnostics, continuous-timeline tapered spike sorting, **mandatory human SUA waveform curation** (`cohort_unit_review.html`), SHA-256 bundle freezing (`bundle_lock.json`), and bespoke downstream modeling audited by an independent statistical exit validator.
+
+### Paired core upgrade
+
+Install the matching core and agent together from the workspace with `python -m pip install -e ./EphysFlow -e ./EphysFlow-Agent`. For earlier PLX projects, check event and epoch clocks, repeat precheck and sorting, then complete human review before freezing a new bundle. Playbook 3 records a single LFP channel or an explicit exclusion. Repeated-stimulus outputs report trial losses. The validator checks exact three-condition Friedman probabilities and their attainable minima through 20 complete subjects.
 
 ---
+
+### Neuropixels review
+
+Read [AP contact checks](references/qc-line-noise-and-drift.md) and [SUA review](references/sua-taxonomy-and-curation.md) before choosing a profile. For an existing lock run `python -m scripts.neuropixels_audit --derivatives /path/to/derivatives` from this repository. It verifies the locked bundle and prints JSON for retained Neuropixels units. Archived grades and decisions stay unchanged.
+
+When upstream reports possible split units, stop at `derivatives/split_review.html`. Follow [the pair review workflow](references/sua-taxonomy-and-curation.md#possible-split-units-before-waveform-review) to re-extract the reviewed spike trains in a new project and obtain fresh waveform decisions. The audit reports historical screening as unavailable when the lock contains no record of it.
 
 ## Non-Bypassable Scientific Guardrails
 
@@ -37,6 +47,12 @@ ln -s /path/to/EphysFlow-Agent ~/.agents/skills/ephysflow-agent
 ```
 
 ---
+
+## Publication figures
+
+Use the [advanced presets](references/advanced-analysis.md) after review for low-channel and dense-probe data. The [advanced playbook](playbooks/advanced_analysis.py) exports single-unit profiles and split-half clustering (P0), simultaneous population dynamics, decoding and encoding (P1), and regional prediction or relative CSD when supported (P2). It reports exclusions and preserves ambiguous assignments. Use matching core and Agent checkouts.
+
+The [preset guide](references/publication-presets.md) maps six questions to plots and includes a runnable two-condition example. After review and locking, run [publication_figures.py](playbooks/publication_figures.py) for single-unit rasters and population comparisons. The three analysis playbooks also export figures. After exit validation, [publication_gallery.py](scripts/publication_gallery.py) combines analyses from one review scope into a printable offline gallery with vector files and linked source data.
 
 ## Running Built-In Advanced Playbooks & Exit Validator from CLI
 
@@ -70,7 +86,7 @@ python "$SKILL_DIR/playbooks/region_coupling_phase_evoked.py" \
 python "$SKILL_DIR/scripts/validate_custom_analysis.py" \
   PROJECT/custom_analysis/adaptation \
   --bundle PROJECT/derivatives \
-  --script PROJECT/custom_analysis/my_script.py
+  --script "$SKILL_DIR/playbooks/repeated_stim_adaptation.py" --require-script
 ```
 
 ---
@@ -79,7 +95,10 @@ python "$SKILL_DIR/scripts/validate_custom_analysis.py" \
 
 - [`SKILL.md`](SKILL.md) — Concise orchestration protocol (Zero-Fork rules + 4 non-bypassable scientific gates)
 - [`agents/openai.yaml`](agents/openai.yaml) — Agent platform discovery metadata
-- [`references/`](references) — 6 modular domain reference guides (hardware & referencing, QC/mains/drift, downstream primitives & `CustomAnalysisWriter` API, SUA curation & LOAO-ARI taxonomy, LFP spatial re-referencing / unbiased connectivity / causal phase / Spike-Field PPC, animal-level statistics & figures)
-- [`playbooks/`](playbooks) — 3 regression-tested advanced downstream modeling templates
+- [`references/`](references) — modular domain reference guides (hardware & referencing, QC/mains/drift, downstream primitives & `CustomAnalysisWriter` API, SUA curation & LOAO-ARI taxonomy, LFP spatial re-referencing / unbiased connectivity / causal phase / Spike-Field PPC, animal-level statistics & figures)
+- [Publication presets](references/publication-presets.md) — event panels, phase and spectral plates, source tables
+- [Advanced analysis](references/advanced-analysis.md) — eligibility, clustering, simultaneous population models and relative CSD
+- [Offline gallery](scripts/publication_gallery.py) — assembles one validated review scope with editable files
+- [`playbooks/`](playbooks) — five downstream playbooks including event figures and advanced analyses
 - [`scripts/validate_custom_analysis.py`](scripts/validate_custom_analysis.py) — Independent statistical recomputation, SHA-256 provenance, and Zero-Fork AST exit validator
 - [`tests/`](tests) — End-to-end playbook tests, 5-recipe validator interoperability tests, and adversarial regression suites
