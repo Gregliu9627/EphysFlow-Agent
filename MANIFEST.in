@@ -1,0 +1,4 @@
+include LICENSE README.md SKILL.md requirements.txt
+recursive-include agents *.yaml
+recursive-include references *.md
+recursive-include tests *.py

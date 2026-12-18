@@ -1,6 +1,6 @@
 # EphysFlow-Agent
 
-**Version 2.0.4** · MIT License · Companion AI Research Skill for [`EphysFlow`](https://github.com/Gregliu9627/EphysFlow)
+**Version 2.0.4** · MIT License · PyPI: [`ephysflow-agent`](https://pypi.org/project/ephysflow-agent/) · Companion AI Research Skill for [`EphysFlow`](https://github.com/Gregliu9627/EphysFlow)
 
 **EphysFlow-Agent** is a general-purpose **AI Research Agent Skill** for reproducible in-vivo extracellular electrophysiology across all major acquisition formats (Plexon `.plx`/`.pl2`, SpikeGLX `*.ap.bin`/`*.lf.bin`, Open Ephys, NWB `.nwb`, Intan `.rhd`/`.rhs`, Blackrock `.ns1`–`.ns6`, Neuralynx `.ncs`, SpikeGadgets `.rec`, EDF/BDF, and raw `.npy`/`.bin`/`.dat`) and probe geometries (single electrodes, microwire arrays, tetrodes, and high-density 64–384 channel silicon probes).
 
